@@ -8,6 +8,7 @@ namespace xctf {
 
 struct PluginConfig {
     std::string target_host = "api.xingchiapi.com";
+    std::vector<std::string> target_auth_ids;
     int trigger_turns = 95;
     int keep_turns = 40;
 };

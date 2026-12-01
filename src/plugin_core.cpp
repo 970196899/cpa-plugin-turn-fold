@@ -168,7 +168,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string("xingchi-turn-fold"));
-    meta.set("Version", JsonValue::make_string("0.1.0"));
+    meta.set("Version", JsonValue::make_string("0.1.1"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
@@ -180,6 +180,14 @@ std::string PluginCore::build_register_result_json() const {
         f.set("Type", JsonValue::make_string("string"));
         f.set("Default", JsonValue::make_string("api.xingchiapi.com"));
         f.set("Description", JsonValue::make_string(u8"生效的上游 base-url 主机名（精确匹配）"));
+        fields.as_array().push_back(std::move(f));
+    }
+    {
+        JsonValue f = JsonValue::make_object();
+        f.set("Name", JsonValue::make_string("target_auth_ids"));
+        f.set("Type", JsonValue::make_string("string"));
+        f.set("Default", JsonValue::make_string(""));
+        f.set("Description", JsonValue::make_string(u8"生效的凭据编号列表（逗号分隔，精确匹配 selected_auth_id；用于 config.yaml API-Key 凭据）"));
         fields.as_array().push_back(std::move(f));
     }
     {
@@ -271,24 +279,39 @@ int PluginCore::handle_intercept_after(std::string_view request,
     }
 
     std::string auth_index;
+    std::string auth_id;
     if (const JsonValue* meta = req_json.find("Metadata"); meta && meta->is_object()) {
         if (const JsonValue* ai = meta->find("selected_auth_index"); ai && ai->is_string()) {
             auth_index = ai->as_string();
         }
-    }
-    if (auth_index.empty()) {
-        response_envelope = make_ok_empty_envelope();
-        return 0;
+        if (const JsonValue* aid = meta->find("selected_auth_id"); aid && aid->is_string()) {
+            auth_id = aid->as_string();
+        }
     }
 
-    std::string auth_host;
-    if (!lookup_auth_host(auth_index, callback_id, auth_host)) {
-        response_envelope = make_ok_empty_envelope();
-        return 0;
+    bool matched = false;
+    if (!auth_id.empty() && !cfg.target_auth_ids.empty()) {
+        for (const auto& candidate : cfg.target_auth_ids) {
+            if (candidate == auth_id) {
+                matched = true;
+                break;
+            }
+        }
     }
-    if (auth_host.empty() || auth_host != cfg.target_host) {
-        response_envelope = make_ok_empty_envelope();
-        return 0;
+    if (!matched) {
+        if (auth_index.empty()) {
+            response_envelope = make_ok_empty_envelope();
+            return 0;
+        }
+        std::string auth_host;
+        if (!lookup_auth_host(auth_index, callback_id, auth_host)) {
+            response_envelope = make_ok_empty_envelope();
+            return 0;
+        }
+        if (auth_host.empty() || auth_host != cfg.target_host) {
+            response_envelope = make_ok_empty_envelope();
+            return 0;
+        }
     }
 
     const JsonValue* body_v = req_json.find("Body");

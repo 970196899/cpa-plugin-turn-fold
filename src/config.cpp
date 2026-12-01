@@ -125,6 +125,50 @@ PluginConfig parse_plugin_config_yaml(std::string_view yaml_text,
     }
 
     size_t pos = 0;
+    bool in_target_auth_ids_list = false;
+    auto push_auth_id = [&](std::string_view raw_item) {
+        std::string item = parse_yaml_scalar(raw_item);
+        std::string trimmed(trim_ascii(item));
+        if (!trimmed.empty()) {
+            cfg.target_auth_ids.push_back(std::move(trimmed));
+        }
+    };
+    auto parse_auth_id_list_inline = [&](std::string_view raw) {
+        raw = trim_ascii(raw);
+        if (raw.empty()) return;
+        // Strip surrounding [...] if inline YAML array
+        if (raw.size() >= 2 && raw.front() == '[' && raw.back() == ']') {
+            raw = raw.substr(1, raw.size() - 2);
+        } else {
+            // If quoted string scalar (e.g. "id1, id2"), unquote first then split by comma
+            std::string scalar = parse_yaml_scalar(raw);
+            size_t s = 0;
+            while (s < scalar.size()) {
+                size_t comma = scalar.find(',', s);
+                std::string_view part = (comma == std::string::npos)
+                                            ? std::string_view(scalar).substr(s)
+                                            : std::string_view(scalar).substr(s, comma - s);
+                std::string trimmed(trim_ascii(part));
+                if (!trimmed.empty()) {
+                    cfg.target_auth_ids.push_back(std::move(trimmed));
+                }
+                if (comma == std::string::npos) break;
+                s = comma + 1;
+            }
+            return;
+        }
+        size_t s = 0;
+        while (s < raw.size()) {
+            size_t comma = raw.find(',', s);
+            std::string_view part = (comma == std::string_view::npos)
+                                        ? raw.substr(s)
+                                        : raw.substr(s, comma - s);
+            push_auth_id(part);
+            if (comma == std::string_view::npos) break;
+            s = comma + 1;
+        }
+    };
+
     while (pos < yaml_text.size()) {
         size_t eol = yaml_text.find('\n', pos);
         std::string_view line = (eol == std::string_view::npos)
@@ -135,11 +179,24 @@ PluginConfig parse_plugin_config_yaml(std::string_view yaml_text,
         if (!line.empty() && line.back() == '\r') {
             line.remove_suffix(1);
         }
-        if (line.empty()) {
+        if (trim_ascii(line).empty()) {
             continue;
         }
-        // Only top-level keys (zero leading indentation)
-        if (line.front() == ' ' || line.front() == '\t' || line.front() == '#' || line.front() == '-') {
+        if (line.front() == '#') {
+            continue;
+        }
+        // Indented line: only consume block sequence items under top-level target_auth_ids
+        if (line.front() == ' ' || line.front() == '\t') {
+            if (in_target_auth_ids_list) {
+                std::string_view t = trim_ascii(line);
+                if (t.size() >= 2 && t[0] == '-' && (t[1] == ' ' || t[1] == '\t')) {
+                    push_auth_id(t.substr(1));
+                }
+            }
+            continue;
+        }
+        in_target_auth_ids_list = false;
+        if (line.front() == '-') {
             continue;
         }
         size_t colon = line.find(':');
@@ -157,6 +214,13 @@ PluginConfig parse_plugin_config_yaml(std::string_view yaml_text,
             }
             if (!normalized.empty()) {
                 cfg.target_host = std::move(normalized);
+            }
+        } else if (key == "target_auth_ids") {
+            cfg.target_auth_ids.clear();
+            if (trim_ascii(val_raw).empty() || trim_ascii(val_raw).front() == '#') {
+                in_target_auth_ids_list = true;
+            } else {
+                parse_auth_id_list_inline(val_raw);
             }
         } else if (key == "trigger_turns") {
             if (!parse_strict_int(val, parsed_trigger)) {

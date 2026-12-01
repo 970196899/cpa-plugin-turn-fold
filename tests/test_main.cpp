@@ -318,6 +318,30 @@ void test_config_yaml_parsing() {
     warnings.clear();
     cfg = parse_plugin_config_yaml("target_host: \"   \"\n", &warnings);
     CHECK_EQ(cfg.target_host, std::string("api.xingchiapi.com"));
+
+    // target_auth_ids: comma-separated string, inline YAML array, and block sequence
+    warnings.clear();
+    cfg = parse_plugin_config_yaml(
+        "target_auth_ids: \"codex:apikey:aaa111, claude:apikey:bbb222 , \"\n", &warnings);
+    CHECK_EQ(cfg.target_auth_ids.size(), size_t(2));
+    CHECK_EQ(cfg.target_auth_ids[0], std::string("codex:apikey:aaa111"));
+    CHECK_EQ(cfg.target_auth_ids[1], std::string("claude:apikey:bbb222"));
+
+    cfg = parse_plugin_config_yaml(
+        "target_auth_ids:\n"
+        "  - codex:apikey:ccc333\n"
+        "  - \"claude:apikey:ddd444\" # comment\n"
+        "store:\n"
+        "  - ignored_nested_item\n",
+        &warnings);
+    CHECK_EQ(cfg.target_auth_ids.size(), size_t(2));
+    CHECK_EQ(cfg.target_auth_ids[0], std::string("codex:apikey:ccc333"));
+    CHECK_EQ(cfg.target_auth_ids[1], std::string("claude:apikey:ddd444"));
+
+    cfg = parse_plugin_config_yaml("target_auth_ids: [\"id1\", 'id2']\n", &warnings);
+    CHECK_EQ(cfg.target_auth_ids.size(), size_t(2));
+    CHECK_EQ(cfg.target_auth_ids[0], std::string("id1"));
+    CHECK_EQ(cfg.target_auth_ids[1], std::string("id2"));
 }
 
 void test_url_host_extraction() {
@@ -1197,7 +1221,8 @@ void test_fold_openai_responses_boundary_fidelity_and_fallback() {
 }
 
 std::string make_intercept_req_json(std::string_view fmt, std::string_view auth_idx,
-                                    std::string_view raw_body, bool raw_b64_override = false) {
+                                    std::string_view raw_body, bool raw_b64_override = false,
+                                    std::string_view auth_id = "") {
     using namespace xctf;
     JsonValue req = JsonValue::make_object();
     req.set("RequestID", JsonValue::make_string("req-1"));
@@ -1211,6 +1236,9 @@ std::string make_intercept_req_json(std::string_view fmt, std::string_view auth_
     JsonValue meta = JsonValue::make_object();
     if (!auth_idx.empty()) {
         meta.set("selected_auth_index", JsonValue::make_string(std::string(auth_idx)));
+    }
+    if (!auth_id.empty()) {
+        meta.set("selected_auth_id", JsonValue::make_string(std::string(auth_id)));
     }
     req.set("Metadata", std::move(meta));
     req.set("host_callback_id", JsonValue::make_string("cb-123"));
@@ -1250,7 +1278,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Version") && !meta->find("Version")->as_string().empty());
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
-    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 3);
+    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
     const JsonValue* caps = res->find("capabilities");
     CHECK(caps && caps->find("request_interceptor") && caps->find("request_interceptor")->as_bool());
     CHECK(caps && caps->find("request_interceptor_omit_body_before") &&
@@ -1425,6 +1453,47 @@ void test_rpc_cache_invalidation_generation_interleaving() {
     CHECK_EQ(out_c, std::string(R"({"ok":true,"result":{}})"));
 }
 
+void test_rpc_selected_auth_id_exact_match() {
+    using namespace xctf;
+    int host_auth_calls = 0;
+    PluginCore core(
+        [&](std::string_view method, std::string_view, std::string& resp) -> bool {
+            if (method == "host.auth.get_runtime") {
+                ++host_auth_calls;
+                // Simulate CPA config.yaml API-key credential where host.auth.get_runtime returns ok=false
+                resp = R"({"ok":false,"error":{"code":"not_found","message":"auth runtime info not found"}})";
+                return true;
+            }
+            resp = R"({"ok":true,"result":{}})";
+            return true;
+        },
+        nullptr);
+
+    std::string yaml_b64 = base64_encode("target_auth_ids: \"codex:apikey:862172e6b6ab,claude:apikey:13c07f8edde0\"\n");
+    std::string out;
+    std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + yaml_b64 + "\"}";
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
+
+    // Matching selected_auth_id folds even when host.auth.get_runtime is unavailable (and skips host lookup)
+    std::string req_hit = make_intercept_req_json("claude", "idx-1", make_claude_tool_req(100), false,
+                                                  "codex:apikey:862172e6b6ab");
+    CHECK_EQ(core.handle_call("request.intercept_after", req_hit, out), 0);
+    CHECK_EQ(host_auth_calls, 0);
+    JsonValue env;
+    CHECK(json_parse(out, env));
+    const JsonValue* b64 = env.find("result")->find("Body");
+    CHECK(b64 != nullptr && b64->is_string());
+    std::string decoded;
+    CHECK(base64_decode(b64->as_string(), decoded));
+    CHECK_EQ(count_claude_assistant_turns(decoded), 45);
+
+    // Non-matching selected_auth_id (even with same model!) passes through untouched
+    std::string req_miss = make_intercept_req_json("claude", "idx-2", make_claude_tool_req(200), false,
+                                                   "claude:apikey:other_provider");
+    CHECK_EQ(core.handle_call("request.intercept_after", req_miss, out), 0);
+    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
+}
+
 void test_rpc_intercept_after_multi_format_and_error_fallback() {
     using namespace xctf;
     int log_calls = 0;
@@ -1587,9 +1656,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.1.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.1.1.dll";
     }
-    return "build\\xingchi-turn-fold-v0.1.0.dll";
+    return "build\\xingchi-turn-fold-v0.1.1.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -1795,6 +1864,7 @@ int main() {
     test_rpc_quiesce_shutdown_and_before_auth();
     test_rpc_intercept_after_host_routing_and_cache();
     test_rpc_cache_invalidation_generation_interleaving();
+    test_rpc_selected_auth_id_exact_match();
     test_rpc_intercept_after_multi_format_and_error_fallback();
     test_dll_c_abi_end_to_end();
     test_dll_concurrent_reconfigure_and_shutdown();
