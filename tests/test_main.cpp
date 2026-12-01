@@ -9,30 +9,38 @@
 #include <vector>
 
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 #include "base64.hpp"
 #include "config.hpp"
 #include "folder.hpp"
 #include "json.hpp"
+#include "local_http.hpp"
 #include "plugin_core.hpp"
+#include "provider_autodetect.hpp"
+#include "sha256.hpp"
 
 namespace {
 
 std::atomic<bool> g_fail_new{false};
 std::atomic<int> g_fail_after_n_allocs{-1};
 std::atomic<int> g_alloc_during_test{0};
+std::atomic<int> g_failed_new_attempts{0};
 std::atomic<int> g_live_allocs{0};
 
 } // namespace
 
 void* operator new(std::size_t sz) {
     if (g_fail_new.load(std::memory_order_relaxed)) {
+        g_failed_new_attempts.fetch_add(1, std::memory_order_relaxed);
         throw std::bad_alloc();
     }
     int rem = g_fail_after_n_allocs.load(std::memory_order_relaxed);
     if (rem >= 0) {
         if (rem == 0) {
+            g_failed_new_attempts.fetch_add(1, std::memory_order_relaxed);
             throw std::bad_alloc();
         }
         g_fail_after_n_allocs.store(rem - 1, std::memory_order_relaxed);
@@ -63,6 +71,35 @@ void operator delete(void* p, std::size_t) noexcept {
 namespace {
 
 int g_failures = 0;
+
+class ScopedTestWatchdog {
+public:
+    explicit ScopedTestWatchdog(int timeout_ms) : done_(false) {
+        worker_ = std::thread([this, timeout_ms]() {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this]() { return done_; })) {
+                std::cerr << "[WATCHDOG] Test hung beyond " << timeout_ms << "ms; aborting.\n";
+                std::_Exit(1);
+            }
+        });
+    }
+    ~ScopedTestWatchdog() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            done_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool done_;
+    std::thread worker_;
+};
 
 void check(bool cond, const char* expr, const char* file, int line, const std::string& msg = "") {
     if (!cond) {
@@ -342,6 +379,65 @@ void test_config_yaml_parsing() {
     CHECK_EQ(cfg.target_auth_ids.size(), size_t(2));
     CHECK_EQ(cfg.target_auth_ids[0], std::string("id1"));
     CHECK_EQ(cfg.target_auth_ids[1], std::string("id2"));
+
+    // v0.2 RequestConfigSnapshot / RefreshConfig split & new settings
+    {
+        warnings.clear();
+        PluginConfig def_cfg = parse_plugin_config_yaml("", &warnings);
+        RequestConfigSnapshot req_snap = def_cfg.request_snapshot();
+        RefreshConfig ref_cfg = def_cfg.refresh_config();
+        CHECK_EQ(req_snap.target_host, std::string("api.xingchiapi.com"));
+        CHECK_EQ(req_snap.trigger_turns, 95);
+        CHECK_EQ(req_snap.keep_turns, 40);
+        CHECK_EQ(ref_cfg.target_name_prefix, std::string(u8"星驰API"));
+        CHECK_EQ(ref_cfg.management_url, std::string("http://127.0.0.1:8317"));
+        CHECK_EQ(ref_cfg.management_key, std::string(""));
+        CHECK_EQ(ref_cfg.refresh_interval_seconds, 60);
+        CHECK(warnings.empty());
+    }
+    {
+        // Custom UTF-8 prefix, trailing slashes stripped on management_url, nested store ignored
+        std::string y2 =
+            "store:\n"
+            "  target_name_prefix: WRONG_PREFIX\n"
+            "  management_url: http://evil.local:9999\n"
+            "  management_key: WRONG_KEY\n"
+            "  refresh_interval_seconds: 5\n"
+            "target_name_prefix: \"星驰API-自定义\"\n"
+            "management_url: \"http://127.0.0.1:8317///\"\n"
+            "management_key: \"secret_mgmt_tok_001\"\n"
+            "refresh_interval_seconds: 30\n";
+        warnings.clear();
+        PluginConfig c2 = parse_plugin_config_yaml(y2, &warnings);
+        CHECK_EQ(c2.target_name_prefix, std::string(u8"星驰API-自定义"));
+        CHECK_EQ(c2.management_url, std::string("http://127.0.0.1:8317"));
+        CHECK_EQ(c2.management_key, std::string("secret_mgmt_tok_001"));
+        CHECK_EQ(c2.refresh_interval_seconds, 30);
+        CHECK(warnings.empty());
+    }
+    {
+        // Explicit empty target_name_prefix disables auto-detect (does NOT fall back to default)
+        warnings.clear();
+        PluginConfig c3 = parse_plugin_config_yaml("target_name_prefix: \"\"\n", &warnings);
+        CHECK_EQ(c3.target_name_prefix, std::string(""));
+        CHECK(warnings.empty());
+    }
+    {
+        // Invalid refresh_interval_seconds and invalid management_url fall back with warnings (never leaking management_key)
+        for (const char* bad_iv : {"0", "-5", "abc"}) {
+            warnings.clear();
+            std::string y = std::string("management_key: \"SUPER_SECRET_KEY_XYZ\"\n") +
+                            "refresh_interval_seconds: " + bad_iv + "\n" +
+                            "management_url: \"ftp://bad.host\"\n";
+            PluginConfig c4 = parse_plugin_config_yaml(y, &warnings);
+            CHECK_EQ(c4.refresh_interval_seconds, 60);
+            CHECK_EQ(c4.management_url, std::string("http://127.0.0.1:8317"));
+            CHECK(warnings.size() >= 2);
+            for (const auto& w : warnings) {
+                CHECK(w.find("SUPER_SECRET_KEY_XYZ") == std::string::npos);
+            }
+        }
+    }
 }
 
 void test_url_host_extraction() {
@@ -1275,31 +1371,34 @@ void test_rpc_register_and_reconfigure() {
     CHECK_EQ(sv, int64_t(7));
     const JsonValue* meta = res->find("metadata");
     CHECK(meta && meta->find("Name") && !meta->find("Name")->as_string().empty());
-    CHECK(meta && meta->find("Version") && !meta->find("Version")->as_string().empty());
+    CHECK(meta && meta->find("Version") && meta->find("Version")->as_string() == "0.2.0");
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
-    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
+    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 8);
     const JsonValue* caps = res->find("capabilities");
     CHECK(caps && caps->find("request_interceptor") && caps->find("request_interceptor")->as_bool());
     CHECK(caps && caps->find("request_interceptor_omit_body_before") &&
           caps->find("request_interceptor_omit_body_before")->as_bool());
 
-    // Populate cache once
-    std::string ir = make_intercept_req_json("claude", "xc", make_claude_chat_req(5));
+    // 1. Reconfigure updates thresholds & target_auth_ids with zero host.auth.get_runtime calls
+    std::string ir = make_intercept_req_json("claude", "xc", make_claude_chat_req(5), false,
+                                             "codex:apikey:xc0000000001");
     CHECK_EQ(core.handle_call("request.intercept_after", ir, out), 0);
-    CHECK_EQ(auth_calls, 1);
+    CHECK_EQ(auth_calls, 0);
+    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
 
-    // plugin.reconfigure must return full registration object, apply new thresholds, and clear cache
-    std::string new_yaml_b64 = base64_encode("trigger_turns: 4\nkeep_turns: 2\n");
+    // plugin.reconfigure must return full registration object and apply new thresholds + target_auth_ids
+    std::string new_yaml_b64 = base64_encode(
+        "target_auth_ids: \"codex:apikey:xc0000000001\"\ntrigger_turns: 4\nkeep_turns: 2\n");
     std::string rec_req = std::string(R"({"schema_version":7,"config_yaml":")") + new_yaml_b64 + "\"}";
     CHECK_EQ(core.handle_call("plugin.reconfigure", rec_req, out), 0);
     JsonValue rec_env;
     CHECK(json_parse(out, rec_env));
     CHECK(rec_env.find("result")->find("capabilities")->find("request_interceptor")->as_bool());
 
-    // Now 5 turns folds (because trigger=4, keep=2) AND cache was cleared (auth_calls becomes 2)
+    // Now 5 turns folds (because trigger=4, keep=2) and host.auth.get_runtime is still 0
     CHECK_EQ(core.handle_call("request.intercept_after", ir, out), 0);
-    CHECK_EQ(auth_calls, 2);
+    CHECK_EQ(auth_calls, 0);
     JsonValue ir_env;
     CHECK(json_parse(out, ir_env));
     CHECK(ir_env.find("result")->find("Body") != nullptr);
@@ -1319,109 +1418,14 @@ void test_rpc_quiesce_shutdown_and_before_auth() {
 
 void test_rpc_intercept_after_host_routing_and_cache() {
     using namespace xctf;
-    int64_t now = 5000;
-    int xc_calls = 0;
-    int fail_calls = 0;
-    int log_calls = 0;
-    bool fail_auth = false;
-
-    PluginCore core(
-        [&](std::string_view method, std::string_view req, std::string& resp) -> bool {
-            if (method == "host.log") {
-                ++log_calls;
-                resp = R"({"ok":true,"result":{}})";
-                return true;
-            }
-            if (method == "host.auth.get_runtime") {
-                JsonValue j;
-                json_parse(req, j);
-                std::string idx = j.find("auth_index")->as_string();
-                if (idx == "auth-other") {
-                    resp = R"({"ok":true,"result":{"auth":{"auth_index":"auth-other","base_url":"https://api.anthropic.com"}}})";
-                    return true;
-                }
-                if (idx == "auth-xc-codex") {
-                    ++xc_calls;
-                    resp = R"({"ok":true,"result":{"auth":{"auth_index":"auth-xc-codex","base_url":"https://api.xingchiapi.com/v1"}}})";
-                    return true;
-                }
-                if (idx == "auth-fail") {
-                    ++fail_calls;
-                    if (fail_auth) return false;
-                    resp = R"({"ok":true,"result":{"auth":{"auth_index":"auth-fail","base_url":"https://api.xingchiapi.com"}}})";
-                    return true;
-                }
-            }
-            return false;
-        },
-        [&]() { return now; });
-
-    std::string out;
-    // Non-xingchi 200 turns -> untouched {}
-    std::string other_req = make_intercept_req_json("claude", "auth-other", make_claude_tool_req(200));
-    CHECK_EQ(core.handle_call("request.intercept_after", other_req, out), 0);
-    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
-
-    // Xingchi 100 turns -> folded to 45 turns
-    std::string xc_req = make_intercept_req_json("claude", "auth-xc-codex", make_claude_tool_req(100));
-    CHECK_EQ(core.handle_call("request.intercept_after", xc_req, out), 0);
-    CHECK_EQ(xc_calls, 1);
-    JsonValue env;
-    CHECK(json_parse(out, env));
-    const JsonValue* b64 = env.find("result")->find("Body");
-    CHECK(b64 != nullptr && b64->is_string());
-    std::string decoded;
-    CHECK(base64_decode(b64->as_string(), decoded));
-    CHECK_EQ(count_claude_assistant_turns(decoded), 45);
-
-    // Within 30s TTL -> cache hit (xc_calls still 1)
-    now += 29;
-    CHECK_EQ(core.handle_call("request.intercept_after", xc_req, out), 0);
-    CHECK_EQ(xc_calls, 1);
-
-    // Past 30s TTL -> re-queries host (xc_calls becomes 2)
-    now += 2;
-    CHECK_EQ(core.handle_call("request.intercept_after", xc_req, out), 0);
-    CHECK_EQ(xc_calls, 2);
-
-    // Host lookup failure -> logs warn, returns {}, does NOT cache failure
-    fail_auth = true;
-    std::string fail_req = make_intercept_req_json("claude", "auth-fail", make_claude_tool_req(100));
-    CHECK_EQ(core.handle_call("request.intercept_after", fail_req, out), 0);
-    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
-    CHECK_EQ(fail_calls, 1);
-    CHECK(log_calls >= 1);
-
-    // Next call retries host lookup (not cached) and succeeds
-    fail_auth = false;
-    CHECK_EQ(core.handle_call("request.intercept_after", fail_req, out), 0);
-    CHECK_EQ(fail_calls, 2);
-    JsonValue env2;
-    CHECK(json_parse(out, env2));
-    CHECK(env2.find("result")->find("Body") != nullptr);
-}
-
-void test_rpc_cache_invalidation_generation_interleaving() {
-    using namespace xctf;
-    std::promise<void> in_host_call;
-    std::promise<void> release_host_call;
-    auto in_host_fut = in_host_call.get_future();
-    auto release_fut = release_host_call.get_future().share();
-    std::atomic<int> call_num{0};
-
+    // v0.2 regression: non-xingchi provider that shares api.xingchiapi.com host MUST NOT be folded,
+    // and request.intercept_after MUST NEVER invoke host.auth.get_runtime (O(1) non-blocking match).
+    std::atomic<int> host_auth_calls{0};
     PluginCore core(
         [&](std::string_view method, std::string_view, std::string& resp) -> bool {
             if (method == "host.auth.get_runtime") {
-                int n = call_num.fetch_add(1);
-                if (n == 0) {
-                    // First in-flight call pauses while reconfigure invalidates the cache
-                    in_host_call.set_value();
-                    release_fut.wait();
-                    resp = R"({"ok":true,"result":{"auth":{"auth_index":"auth-race","base_url":"https://api.xingchiapi.com/v1"}}})";
-                    return true;
-                }
-                // After reconfigure, credential now points to a non-xingchi host
-                resp = R"({"ok":true,"result":{"auth":{"auth_index":"auth-race","base_url":"https://api.anthropic.com"}}})";
+                host_auth_calls.fetch_add(1);
+                resp = R"({"ok":true,"result":{"auth":{"auth_index":"same-host-other","base_url":"https://api.xingchiapi.com/v1"}}})";
                 return true;
             }
             resp = R"({"ok":true,"result":{}})";
@@ -1429,28 +1433,88 @@ void test_rpc_cache_invalidation_generation_interleaving() {
         },
         nullptr);
 
-    std::string req = make_intercept_req_json("claude", "auth-race", make_claude_tool_req(100));
-    std::string out_a;
-    std::thread t_a([&]() {
-        core.handle_call("request.intercept_after", req, out_a);
-    });
+    std::string out;
+    std::string reg_b64 = base64_encode("target_auth_ids: \"codex:apikey:xc_only_0001\"\n");
+    std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + reg_b64 + "\"}";
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
 
-    // Wait until thread A is inside host.auth.get_runtime (outside mutex)
-    in_host_fut.wait();
+    // Non-xingchi provider with SAME api.xingchiapi.com host -> MUST pass through untouched, 0 host callbacks
+    std::string same_host_non_xc = make_intercept_req_json(
+        "claude", "same-host-other", make_claude_tool_req(200), false, "codex:apikey:non_xc_same_host");
+    CHECK_EQ(core.handle_call("request.intercept_after", same_host_non_xc, out), 0);
+    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
+    CHECK_EQ(host_auth_calls.load(), 0);
 
-    // Thread B reconfigures & clears cache (increments cache_gen_)
-    std::string out_rec;
-    CHECK_EQ(core.handle_call("plugin.reconfigure", R"({"schema_version":7,"config_yaml":null})", out_rec), 0);
+    // Matched selected_auth_id -> folded to 45 turns, 0 host callbacks
+    std::string xc_req = make_intercept_req_json(
+        "claude", "idx-xc", make_claude_tool_req(100), false, "codex:apikey:xc_only_0001");
+    CHECK_EQ(core.handle_call("request.intercept_after", xc_req, out), 0);
+    CHECK_EQ(host_auth_calls.load(), 0);
+    JsonValue env;
+    CHECK(json_parse(out, env));
+    const JsonValue* b64 = env.find("result")->find("Body");
+    CHECK(b64 != nullptr && b64->is_string());
+    std::string decoded;
+    CHECK(base64_decode(b64->as_string(), decoded));
+    CHECK_EQ(count_claude_assistant_turns(decoded), 45);
+}
 
-    // Let thread A finish and attempt to write stale URL back into cache
-    release_host_call.set_value();
-    t_a.join();
+void test_rpc_cache_invalidation_generation_interleaving() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    // Verify stale in-flight background refresh cannot overwrite newer generation after reconfigure
+    std::promise<void> in_http_call;
+    std::promise<void> release_http_call;
+    auto in_http_fut = in_http_call.get_future();
+    auto release_fut = release_http_call.get_future().share();
+    std::atomic<int> call_num{0};
 
-    // Subsequent request MUST NOT see the stale xingchi host from thread A; it must re-query and see anthropic (pass-through)
-    std::string out_c;
-    CHECK_EQ(core.handle_call("request.intercept_after", req, out_c), 0);
-    CHECK_EQ(call_num.load(), 2);
-    CHECK_EQ(out_c, std::string(R"({"ok":true,"result":{}})"));
+    const std::string stale_yaml =
+        "api-keys:\n  codex:\n    - name: \"星驰API-Stale\"\n      base-url: \"https://api.example-xc.test/v1\"\n      keys:\n        - api-key: \"sk-test-codex-001\"\n";
+    const std::string fresh_yaml =
+        "api-keys:\n  codex:\n    - name: \"其他供应商-Fresh\"\n      base-url: \"https://api.example-xc.test/v1\"\n      keys:\n        - api-key: \"sk-test-codex-001\"\n";
+
+    PluginCore core(
+        [](std::string_view, std::string_view, std::string& resp) {
+            resp = R"({"ok":true,"result":{}})";
+            return true;
+        },
+        nullptr,
+        [&](std::string_view, std::string_view, std::shared_ptr<HttpCancelState>) -> LocalHttpResult {
+            int n = call_num.fetch_add(1);
+            LocalHttpResult r;
+            r.ok = true;
+            r.status_code = 200;
+            if (n == 0) {
+                in_http_call.set_value();
+                release_fut.wait();
+                r.body = stale_yaml; // stale generation tries to return xingchi provider
+            } else {
+                r.body = fresh_yaml; // new generation has NO xingchi provider
+            }
+            return r;
+        });
+
+    std::string cfg_b64 = base64_encode("management_url: \"http://127.0.0.1:8317\"\nmanagement_key: \"tok\"\n");
+    std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_b64 + "\"}";
+    std::string out;
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
+
+    in_http_fut.wait();
+    // Reconfigure increments cache_gen_ while call #0 is still in flight
+    CHECK_EQ(core.handle_call("plugin.reconfigure", reg_req, out), 0);
+    release_http_call.set_value();
+
+    for (int i = 0; i < 200 && call_num.load() < 2; ++i) Sleep(10);
+    CHECK(call_num.load() >= 2);
+    Sleep(30);
+
+    // Stale result MUST have been discarded; codex:apikey:68ef958fcde8 MUST NOT fold!
+    std::string req = make_intercept_req_json("claude", "i1", make_claude_tool_req(100), false,
+                                              "codex:apikey:68ef958fcde8");
+    CHECK_EQ(core.handle_call("request.intercept_after", req, out), 0);
+    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
+    core.shutdown();
 }
 
 void test_rpc_selected_auth_id_exact_match() {
@@ -1522,12 +1586,18 @@ void test_rpc_intercept_after_multi_format_and_error_fallback() {
         nullptr);
 
     std::string out;
+    std::string reg_b64 = base64_encode("target_auth_ids: \"codex:apikey:xc_multi_0001\"\n");
+    std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + reg_b64 + "\"}";
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
+
     // OpenAI Chat / Responses / Codex on xingchi -> folded
     for (const char* fmt : {"openai", "openai-response", "codex"}) {
         std::string raw = (std::string(fmt) == "openai")
                               ? make_openai_chat_tool_req(100)
                               : make_openai_responses_tool_req(100);
-        CHECK_EQ(core.handle_call("request.intercept_after", make_intercept_req_json(fmt, "xc", raw), out), 0);
+        CHECK_EQ(core.handle_call("request.intercept_after",
+                                  make_intercept_req_json(fmt, "xc", raw, false, "codex:apikey:xc_multi_0001"), out),
+                 0);
         JsonValue env;
         CHECK(json_parse(out, env));
         CHECK(env.find("result")->find("Body") != nullptr);
@@ -1536,21 +1606,27 @@ void test_rpc_intercept_after_multi_format_and_error_fallback() {
         std::string raw200 = (std::string(fmt) == "openai")
                                  ? make_openai_chat_tool_req(200)
                                  : make_openai_responses_tool_req(200);
-        CHECK_EQ(core.handle_call("request.intercept_after", make_intercept_req_json(fmt, "other", raw200), out), 0);
+        CHECK_EQ(core.handle_call("request.intercept_after",
+                                  make_intercept_req_json(fmt, "other", raw200, false, "codex:apikey:other_0001"), out),
+                 0);
         CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
     }
 
     // Unrecognized format (gemini) -> untouched {} and NO error log
     int logs_before = log_calls;
     CHECK_EQ(core.handle_call("request.intercept_after",
-                              make_intercept_req_json("gemini", "xc", R"({"contents":[]})"), out),
+                              make_intercept_req_json("gemini", "xc", R"({"contents":[]})", false,
+                                                      "codex:apikey:xc_multi_0001"),
+                              out),
              0);
     CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
     CHECK_EQ(log_calls, logs_before);
 
     // Corrupted Base64 -> warn log with host_callback_id + untouched {}
     CHECK_EQ(core.handle_call("request.intercept_after",
-                              make_intercept_req_json("claude", "xc", "!!!bad_b64!!!", true), out),
+                              make_intercept_req_json("claude", "xc", "!!!bad_b64!!!", true,
+                                                      "codex:apikey:xc_multi_0001"),
+                              out),
              0);
     CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
     CHECK(log_calls > logs_before);
@@ -1559,7 +1635,9 @@ void test_rpc_intercept_after_multi_format_and_error_fallback() {
     // Malformed JSON body -> warn log + untouched {}
     int logs_before2 = log_calls;
     CHECK_EQ(core.handle_call("request.intercept_after",
-                              make_intercept_req_json("claude", "xc", "{not valid json"), out),
+                              make_intercept_req_json("claude", "xc", "{not valid json", false,
+                                                      "codex:apikey:xc_multi_0001"),
+                              out),
              0);
     CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
     CHECK(log_calls > logs_before2);
@@ -1656,9 +1734,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.1.1.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.1.1.dll";
+    return "build\\xingchi-turn-fold-v0.2.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -1684,8 +1762,10 @@ void test_dll_c_abi_end_to_end() {
     CHECK(plugin_api.call != nullptr && plugin_api.free_buffer != nullptr && plugin_api.shutdown != nullptr);
 
     int rc = -1;
-    // register
-    std::string r = call_dll(plugin_api, "plugin.register", R"({"schema_version":7,"config_yaml":null})", rc);
+    // register with target_auth_ids
+    std::string dll_cfg = base64_encode("target_auth_ids: \"codex:apikey:dll_xc_0001\"\n");
+    std::string r = call_dll(plugin_api, "plugin.register",
+                             std::string(R"({"schema_version":7,"config_yaml":")") + dll_cfg + "\"}", rc);
     CHECK_EQ(rc, 0);
     CHECK(r.find("xingchi-turn-fold") != std::string::npos);
 
@@ -1696,7 +1776,9 @@ void test_dll_c_abi_end_to_end() {
 
     // intercept_after: xingchi 200 turns -> folded
     r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-xc", make_claude_tool_req(200)), rc);
+                 make_intercept_req_json("claude", "auth-xc", make_claude_tool_req(200), false,
+                                         "codex:apikey:dll_xc_0001"),
+                 rc);
     CHECK_EQ(rc, 0);
     JsonValue env;
     CHECK(json_parse(r, env));
@@ -1704,14 +1786,18 @@ void test_dll_c_abi_end_to_end() {
 
     // intercept_after: non-xingchi 200 turns -> untouched
     r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-other", make_claude_tool_req(200)), rc);
+                 make_intercept_req_json("claude", "auth-other", make_claude_tool_req(200), false,
+                                         "codex:apikey:dll_other_0001"),
+                 rc);
     CHECK_EQ(rc, 0);
     CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
 
-    // intercept_after: malformed JSON -> fail-open + warn log
+    // intercept_after: malformed JSON -> fail-open + warn log (also exercises host.log buffer alloc/free)
     int logs_before = st.log_count.load();
     r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-xc", "{broken"), rc);
+                 make_intercept_req_json("claude", "auth-xc", "{broken", false,
+                                         "codex:apikey:dll_xc_0001"),
+                 rc);
     CHECK_EQ(rc, 0);
     CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
     CHECK(st.log_count.load() > logs_before);
@@ -1762,15 +1848,17 @@ void test_dll_concurrent_reconfigure_and_shutdown() {
     CHECK_EQ(init_fn(&host_api, &plugin_api), 0);
 
     int rc = -1;
-    call_dll(plugin_api, "plugin.register", R"({"schema_version":7,"config_yaml":null})", rc);
+    std::string rec1 = std::string(R"({"schema_version":7,"config_yaml":")") +
+                       base64_encode("target_auth_ids: \"codex:apikey:dll_xc_0001\"\ntrigger_turns: 95\nkeep_turns: 40\n") + "\"}";
+    std::string rec2 = std::string(R"({"schema_version":7,"config_yaml":")") +
+                       base64_encode("target_auth_ids: \"codex:apikey:dll_xc_0001\"\ntrigger_turns: 80\nkeep_turns: 30\n") + "\"}";
+    call_dll(plugin_api, "plugin.register", rec1, rc);
     CHECK_EQ(rc, 0);
 
-    std::string xc_req = make_intercept_req_json("claude", "auth-xc", make_claude_tool_req(100));
-    std::string other_req = make_intercept_req_json("claude", "auth-other", make_claude_tool_req(100));
-    std::string rec1 = std::string(R"({"schema_version":7,"config_yaml":")") +
-                       base64_encode("trigger_turns: 95\nkeep_turns: 40\n") + "\"}";
-    std::string rec2 = std::string(R"({"schema_version":7,"config_yaml":")") +
-                       base64_encode("trigger_turns: 80\nkeep_turns: 30\n") + "\"}";
+    std::string xc_req = make_intercept_req_json("claude", "auth-xc", make_claude_tool_req(100), false,
+                                                 "codex:apikey:dll_xc_0001");
+    std::string other_req = make_intercept_req_json("claude", "auth-other", make_claude_tool_req(100), false,
+                                                    "codex:apikey:dll_other_0001");
 
     std::atomic<int> bad_responses{0};
     std::vector<std::thread> workers;
@@ -1842,15 +1930,1013 @@ void test_dll_concurrent_reconfigure_and_shutdown() {
     FreeLibrary(mod);
 }
 
+void test_sha256_vectors_and_secure_zero() {
+    using namespace xctf;
+    // RFC 6234 standard test vectors
+    CHECK_EQ(sha256_hex(""),
+             std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    CHECK_EQ(sha256_hex("abc"),
+             std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    CHECK_EQ(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+             std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+
+    // 55, 56, 64, 112 byte boundary checks + NUL byte + chunked update equivalence
+    for (size_t len : {size_t(55), size_t(56), size_t(64), size_t(112)}) {
+        std::string data(len, 'a');
+        data[len / 2] = '\0';
+        std::string one_shot = sha256_hex(data);
+        Sha256 h;
+        h.update(data.data(), len / 3);
+        h.update(data.data() + len / 3, len - len / 3);
+        CHECK_EQ(h.final_hex(), one_shot);
+    }
+
+    // Verify secure_zero & ScopedStringZero / ScopedWStringZero actually overwrite memory with 0x00
+    {
+        std::string s(64, 'K');
+        volatile const unsigned char* p = reinterpret_cast<volatile const unsigned char*>(s.data());
+        secure_zero(s.data(), s.size());
+        for (size_t i = 0; i < 64; ++i) {
+            CHECK_EQ(static_cast<int>(p[i]), 0);
+        }
+    }
+    {
+        std::string s(64, 'S');
+        {
+            ScopedStringZero guard(s);
+            CHECK_EQ(s.size(), size_t(64));
+        }
+        CHECK(s.empty());
+        // Capacity buffer itself must have been zeroed before clear()
+        if (s.capacity() >= 64) {
+            volatile const unsigned char* p = reinterpret_cast<volatile const unsigned char*>(s.data());
+            for (size_t i = 0; i < 64; ++i) {
+                CHECK_EQ(static_cast<int>(p[i]), 0);
+            }
+        }
+    }
+    {
+        std::wstring ws(64, L'W');
+        {
+            ScopedWStringZero guard(ws);
+            CHECK_EQ(ws.size(), size_t(64));
+        }
+        CHECK(ws.empty());
+        if (ws.capacity() >= 64) {
+            volatile const wchar_t* p = ws.data();
+            for (size_t i = 0; i < 64; ++i) {
+                CHECK_EQ(static_cast<int>(p[i]), 0);
+            }
+        }
+    }
+}
+
+class LoopbackHttpStub {
+public:
+    using HandlerFn = std::function<void(SOCKET client, const std::string& req)>;
+
+    explicit LoopbackHttpStub(HandlerFn handler, int max_accepts = 1, int accept_timeout_ms = 4000)
+        : handler_(std::move(handler)), max_accepts_(max_accepts), accept_timeout_ms_(accept_timeout_ms) {
+        listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_sock_ == INVALID_SOCKET) return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(listen_sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            listen(listen_sock_, 8) != 0) {
+            closesocket(listen_sock_);
+            listen_sock_ = INVALID_SOCKET;
+            return;
+        }
+        int namelen = sizeof(addr);
+        if (getsockname(listen_sock_, reinterpret_cast<sockaddr*>(&addr), &namelen) == 0) {
+            port_ = ntohs(addr.sin_port);
+        }
+        server_thread_ = std::thread([this]() { run(); });
+    }
+
+    ~LoopbackHttpStub() {
+        stop_.store(true);
+        if (listen_sock_ != INVALID_SOCKET) {
+            closesocket(listen_sock_);
+            listen_sock_ = INVALID_SOCKET;
+        }
+        if (server_thread_.joinable()) {
+            server_thread_.join();
+        }
+    }
+
+    bool stopped() const { return stop_.load(); }
+    void wait_bounded_or_stop(int max_ms) const {
+        int steps = max_ms / 20;
+        for (int i = 0; i < steps && !stop_.load(); ++i) {
+            Sleep(20);
+        }
+    }
+
+    uint16_t port() const { return port_; }
+    std::string url(const std::string& path) const {
+        return "http://127.0.0.1:" + std::to_string(port_) + path;
+    }
+
+private:
+    void run() {
+        int handled = 0;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(accept_timeout_ms_);
+        while (!stop_.load() && handled < max_accepts_ &&
+               std::chrono::steady_clock::now() < deadline) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listen_sock_, &rfds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 50000;
+            int sel = select(0, &rfds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+            SOCKET c = accept(listen_sock_, nullptr, nullptr);
+            if (c == INVALID_SOCKET) break;
+            ++handled;
+            std::string req;
+            char buf[2048];
+            auto r_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (std::chrono::steady_clock::now() < r_deadline) {
+                fd_set crfds;
+                FD_ZERO(&crfds);
+                FD_SET(c, &crfds);
+                timeval rtv{0, 50000};
+                if (select(0, &crfds, nullptr, nullptr, &rtv) <= 0) break;
+                int n = recv(c, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (req.find("\r\n\r\n") != std::string::npos) break;
+            }
+            if (handler_) {
+                handler_(c, req);
+            }
+            closesocket(c);
+        }
+    }
+
+    HandlerFn handler_;
+    int max_accepts_;
+    int accept_timeout_ms_;
+    SOCKET listen_sock_ = INVALID_SOCKET;
+    uint16_t port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread server_thread_;
+};
+
+void test_local_http_async_no_proxy_and_cancel() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+
+    WSADATA wsa{};
+    CHECK_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
+
+    // 1. Direct NO_PROXY bypasses blackhole HTTP_PROXY / HTTPS_PROXY env vars
+    {
+        SetEnvironmentVariableA("HTTP_PROXY", "http://127.0.0.1:1");
+        SetEnvironmentVariableA("HTTPS_PROXY", "http://127.0.0.1:1");
+        std::string got_req;
+        LoopbackHttpStub stub([&](SOCKET c, const std::string& req) {
+            got_req = req;
+            const char* resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello: world";
+            send(c, resp, static_cast<int>(std::strlen(resp)), 0);
+        });
+        CHECK(stub.port() != 0);
+        auto cancel = std::make_shared<HttpCancelState>();
+        auto res = winhttp_local_get(stub.url("/v0/management/config.yaml"), "test-token-001", cancel);
+        SetEnvironmentVariableA("HTTP_PROXY", nullptr);
+        SetEnvironmentVariableA("HTTPS_PROXY", nullptr);
+        CHECK(res.ok);
+        CHECK(!res.cancelled);
+        CHECK_EQ(res.status_code, 200);
+        CHECK_EQ(res.body, std::string("hello: world"));
+        CHECK(got_req.find("Authorization: Bearer test-token-001") != std::string::npos);
+    }
+
+    // 2. Redirects are NEVER followed (prevents Authorization leak)
+    {
+        std::atomic<int> redirected_hits{0};
+        std::atomic<uint16_t> stub_port{0};
+        LoopbackHttpStub stub(
+            [&](SOCKET c, const std::string& req) {
+                if (req.find("GET /redirected ") != std::string::npos) {
+                    redirected_hits.fetch_add(1);
+                    const char* resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nNO";
+                    send(c, resp, static_cast<int>(std::strlen(resp)), 0);
+                    return;
+                }
+                std::string loc = "http://127.0.0.1:" + std::to_string(stub_port.load()) + "/redirected";
+                std::string resp = "HTTP/1.1 302 Found\r\nLocation: " + loc +
+                                   "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(c, resp.data(), static_cast<int>(resp.size()), 0);
+            },
+            2);
+        stub_port.store(stub.port());
+        auto cancel = std::make_shared<HttpCancelState>();
+        auto res = winhttp_local_get(stub.url("/v0/management/config.yaml"), "tok", cancel);
+        CHECK(res.ok);
+        CHECK_EQ(res.status_code, 302);
+        CHECK_EQ(redirected_hits.load(), 0);
+    }
+
+    // 3. Stalled response cancelled cleanly via async hCancelEvent + HANDLE_CLOSING
+    {
+        std::atomic<bool> accepted{false};
+        std::atomic<bool> release_server{false};
+        LoopbackHttpStub stub([&](SOCKET, const std::string&) {
+            accepted.store(true);
+            for (int i = 0; i < 150 && !release_server.load(); ++i) {
+                Sleep(20);
+            }
+        });
+        auto cancel = std::make_shared<HttpCancelState>();
+        auto t0 = std::chrono::steady_clock::now();
+        std::thread canceller([&]() {
+            for (int i = 0; i < 40 && !accepted.load(); ++i) Sleep(10);
+            Sleep(50);
+            cancel->cancel();
+        });
+        auto res = winhttp_local_get(stub.url("/v0/management/config.yaml"), "tok", cancel);
+        canceller.join();
+        release_server.store(true);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        CHECK(!res.ok);
+        CHECK(res.cancelled);
+        CHECK(elapsed_ms < 1500);
+    }
+
+    // 3b. Stalled mid-ReadData cancellation (headers + partial body sent, then stalls while ReadData waits)
+    {
+        std::atomic<bool> partial_sent{false};
+        std::atomic<bool> release_server{false};
+        LoopbackHttpStub stub([&](SOCKET c, const std::string&) {
+            const char* hdr_and_part =
+                "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nPARTIAL123";
+            send(c, hdr_and_part, static_cast<int>(std::strlen(hdr_and_part)), 0);
+            partial_sent.store(true);
+            for (int i = 0; i < 150 && !release_server.load(); ++i) Sleep(20);
+        });
+        auto cancel = std::make_shared<HttpCancelState>();
+        auto t0 = std::chrono::steady_clock::now();
+        std::thread canceller([&]() {
+            for (int i = 0; i < 40 && !partial_sent.load(); ++i) Sleep(10);
+            Sleep(50);
+            cancel->cancel();
+        });
+        auto res = winhttp_local_get(stub.url("/v0/management/config.yaml"), "tok", cancel);
+        canceller.join();
+        release_server.store(true);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        CHECK(!res.ok);
+        CHECK(res.cancelled);
+        CHECK(elapsed_ms < 1500);
+        CHECK_EQ(winhttp_active_handle_count(), 0);
+    }
+
+    // 4. Cancel vs completion race + repeated cancel stress test (strict outcome + zero handle leak)
+    {
+        LoopbackHttpStub stub(
+            [&](SOCKET c, const std::string&) {
+                const char* resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok!!";
+                send(c, resp, static_cast<int>(std::strlen(resp)), 0);
+            },
+            6, 5000);
+        for (int i = 0; i < 6; ++i) {
+            auto cancel = std::make_shared<HttpCancelState>();
+            std::thread racer([&]() {
+                if (i % 2 == 0) Sleep(1);
+                cancel->cancel();
+                cancel->cancel();
+                cancel->cancel();
+            });
+            auto res = winhttp_local_get(stub.url("/v0/management/config.yaml"), "tok", cancel);
+            racer.join();
+            CHECK((res.ok && res.status_code == 200 && res.body == "ok!!") || res.cancelled);
+            CHECK_EQ(winhttp_active_handle_count(), 0);
+        }
+    }
+
+    // 5. Initialization fault injection: event creation, context set, callback registration, redirect policy
+    {
+        LoopbackHttpStub stub([&](SOCKET c, const std::string&) {
+            const char* resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            send(c, resp, static_cast<int>(std::strlen(resp)), 0);
+        });
+        for (auto fault : {WinHttpInitFault::FailEventCreate, WinHttpInitFault::FailSetContext,
+                           WinHttpInitFault::FailSetCallback, WinHttpInitFault::FailRedirectPolicy}) {
+            auto cancel = std::make_shared<HttpCancelState>();
+            auto t0 = std::chrono::steady_clock::now();
+            auto res = winhttp_local_get_with_fault(stub.url("/v0/management/config.yaml"), "tok",
+                                                    cancel, fault);
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            CHECK(!res.ok);
+            CHECK(!res.cancelled);
+            CHECK(!res.error_code.empty());
+            CHECK(elapsed_ms < 200);
+            CHECK_EQ(winhttp_active_handle_count(), 0);
+        }
+    }
+
+    // 6. Negative proof: drive real winhttp_local_get against stalled server without cancelling;
+    //    bounded wait detects non-completion deterministically, then cancels cleanly to tear down.
+    {
+        std::atomic<bool> accepted{false};
+        std::atomic<bool> release_server{false};
+        LoopbackHttpStub stub([&](SOCKET, const std::string&) {
+            accepted.store(true);
+            for (int i = 0; i < 150 && !release_server.load(); ++i) Sleep(20);
+        });
+        auto cancel = std::make_shared<HttpCancelState>();
+        std::atomic<bool> req_done{false};
+        LocalHttpResult res;
+        std::thread runner([&]() {
+            res = winhttp_local_get(stub.url("/v0/management/config.yaml"), "tok", cancel);
+            req_done.store(true);
+        });
+        for (int i = 0; i < 40 && !accepted.load(); ++i) Sleep(10);
+        CHECK(accepted.load());
+        // Bounded wait without calling cancel() MUST time out with req_done == false
+        int steps = 0;
+        constexpr int kMaxSteps = 15;
+        while (!req_done.load() && steps < kMaxSteps) {
+            Sleep(5);
+            ++steps;
+        }
+        CHECK(!req_done.load());
+        CHECK_EQ(steps, kMaxSteps);
+        // Now cancel so runner exits cleanly
+        cancel->cancel();
+        runner.join();
+        release_server.store(true);
+        CHECK(res.cancelled);
+        CHECK_EQ(winhttp_active_handle_count(), 0);
+    }
+
+    WSACleanup();
+}
+
+void test_provider_autodetect_golden_and_yaml() {
+    using namespace xctf;
+
+    // 1. Go UpperLower alternating-case + invalid UTF-8 -> U+FFFD assertions
+    CHECK_EQ(go_to_lower_utf8("\xC4\x80"), std::string("\xC4\x81"));
+    CHECK_EQ(go_to_lower_utf8("\xC4\x81"), std::string("\xC4\x81"));
+    CHECK_EQ(go_to_lower_utf8("\xFF"), std::string("\xEF\xBF\xBD"));
+    CHECK_EQ(go_to_lower_utf8(u8"星驰API-Ä-Compat"), std::string(u8"星驰api-ä-compat"));
+
+    // 2. Golden CPA auth_id vectors (independently precomputed from Go 1.25 / CPA StableIDGenerator)
+    {
+        std::string yaml =
+            "api-keys:\n"
+            "  codex:\n"
+            "    - name: \"其他供应商-前导碰撞\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-codex-001\"\n"
+            "    - name: \"星驰API-Codex-碰撞第二条\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-codex-001\"\n"
+            "    - name: \"星驰API-Unicode空白\"\n"
+            "      base-url: \"\\u3000https://api.example-xc.test/v1\\u00a0\"\n"
+            "      keys:\n"
+            "        - api-key: \"\\u00a0sk-test-unicode-001\\u3000\"\n"
+            "  claude:\n"
+            "    - name: \"星驰API-Claude-Full\"\n"
+            "      base-url: \"https://api.example-xc.test\"\n"
+            "      proxy-url: \"http://127.0.0.1:9999\"\n"
+            "      prefix: \"/teamA/\"\n"
+            "      headers:\n"
+            "        X-B: \"2\"\n"
+            "        X-A: \"1\"\n"
+            "      connection-pool:\n"
+            "        enabled: true\n"
+            "        idle-conn-timeout: \"120s\"\n"
+            "        max-idle-conns-per-host: 4\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-claude-001\"\n"
+            "    - name: \"星驰API-Claude-EmptyPool\"\n"
+            "      base-url: \"https://api.example-xc.test\"\n"
+            "      connection-pool: {}\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-claude-002\"\n"
+            "    - name: \"星驰API-Claude-NoPool\"\n"
+            "      base-url: \"https://api.example-xc.test\"\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-claude-002\"\n"
+            "  openai-compatibility:\n"
+            "    - name: \" \\u3000星驰API-Ä-Compat\\u00a0\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-compat-001\"\n"
+            "    - name: \"星驰API-NoKey\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys: []\n"
+            "    - name: \"星驰API-Disabled\"\n"
+            "      disabled: true\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys:\n"
+            "        - api-key: \"sk-disabled\"\n";
+        std::vector<std::string> ids;
+        std::string err;
+        CHECK(extract_matching_auth_ids(yaml, u8"星驰API", ids, &err));
+        auto has_id = [&](const std::string& target) {
+            return std::find(ids.begin(), ids.end(), target) != ids.end();
+        };
+        CHECK_EQ(ids.size(), size_t(7));
+        CHECK(has_id("codex:apikey:68ef958fcde8-1"));
+        CHECK(!has_id("codex:apikey:68ef958fcde8")); // non-xingchi first entry advanced counter only
+        CHECK(has_id("codex:apikey:2bc9812b67c4"));
+        CHECK(has_id("claude:apikey:a337611c991b"));
+        CHECK(has_id("claude:apikey:5e2c47075052"));
+        CHECK(has_id("claude:apikey:12c8961beb42"));
+        CHECK(has_id(u8"openai-compatibility:星驰api-ä-compat:2b509293980d"));
+        CHECK(has_id(u8"openai-compatibility:星驰api-nokey:e754622deefe"));
+    }
+
+    // 3. Alternating-case U+0100 / U+0101 in openai-compatibility produce same kind
+    {
+        std::string y_upper =
+            "api-keys:\n  openai-compatibility:\n"
+            "    - name: \"星驰API-\xC4\x80\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys:\n        - api-key: \"k1\"\n";
+        std::string y_lower =
+            "api-keys:\n  openai-compatibility:\n"
+            "    - name: \"星驰API-\xC4\x81\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      keys:\n        - api-key: \"k1\"\n";
+        std::vector<std::string> ids1, ids2;
+        CHECK(extract_matching_auth_ids(y_upper, u8"星驰API", ids1));
+        CHECK(extract_matching_auth_ids(y_lower, u8"星驰API", ids2));
+        CHECK_EQ(ids1.size(), size_t(1));
+        CHECK_EQ(ids2.size(), size_t(1));
+        CHECK_EQ(ids1[0], ids2[0]);
+    }
+
+    // 4. Dual-track connection-pool inheritance (codex YAML override vs openai-compatibility whitespace inherit)
+    {
+        std::string yaml =
+            "api-keys:\n"
+            "  codex:\n"
+            "    - name: \"星驰API-CodexPool\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      connection-pool:\n"
+            "        enabled: true\n"
+            "        idle-conn-timeout: \"90s\"\n"
+            "        max-idle-conns-per-host: 8\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-codex-pool\"\n"
+            "        - api-key: \"sk-test-codex-pool\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: null\n"
+            "        - api-key: \"sk-test-codex-pool\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: \"\"\n"
+            "        - api-key: \"sk-test-codex-pool\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: \"  \\u3000\"\n"
+            "  openai-compatibility:\n"
+            "    - name: \"星驰API-Pool\"\n"
+            "      base-url: \"https://api.example-xc.test/v1\"\n"
+            "      connection-pool:\n"
+            "        enabled: true\n"
+            "        idle-conn-timeout: \"90s\"\n"
+            "        max-idle-conns-per-host: 8\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-compat-002\"\n"
+            "        - api-key: \"sk-test-compat-002\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: null\n"
+            "        - api-key: \"sk-test-compat-002\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: \"\"\n"
+            "        - api-key: \"sk-test-compat-002\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: \"  \\u3000\\u00a0\"\n"
+            "        - api-key: \"sk-test-compat-002\"\n"
+            "          connection-pool:\n"
+            "            idle-conn-timeout: \"45s\"\n";
+        std::vector<std::string> ids;
+        std::string err;
+        CHECK(extract_matching_auth_ids(yaml, u8"星驰API", ids, &err));
+        auto has_id = [&](const std::string& target) {
+            return std::find(ids.begin(), ids.end(), target) != ids.end();
+        };
+        // Codex: omitted + null inherit 90s -> e359da336efc & -1; "" + "  \u3000" override empty -> d46e1149b028 & -1
+        CHECK(has_id("codex:apikey:e359da336efc"));
+        CHECK(has_id("codex:apikey:e359da336efc-1"));
+        CHECK(has_id("codex:apikey:d46e1149b028"));
+        CHECK(has_id("codex:apikey:d46e1149b028-1"));
+        // Compat: omitted, null, "", whitespace ALL inherit 90s -> eaf8db7a7e68, -1, -2, -3; explicit "45s" differs
+        CHECK(has_id(u8"openai-compatibility:星驰api-pool:eaf8db7a7e68"));
+        CHECK(has_id(u8"openai-compatibility:星驰api-pool:eaf8db7a7e68-1"));
+        CHECK(has_id(u8"openai-compatibility:星驰api-pool:eaf8db7a7e68-2"));
+        CHECK(has_id(u8"openai-compatibility:星驰api-pool:eaf8db7a7e68-3"));
+        CHECK_EQ(ids.size(), size_t(9));
+    }
+
+    // 5. Full YAML syntax: block scalars (>- / |-), flow root mapping, anchors/aliases/<< merge,
+    //    models[].name immunity, legacy top-level & v8 override, legacy sequence api-keys skipped
+    {
+        std::string yaml =
+            "defaults: &xc_base\n"
+            "  base-url: |-\n"
+            "    https://api.example-xc.test/v1\n"
+            "api-keys:\n"
+            "  codex:\n"
+            "    - <<: *xc_base\n"
+            "      name: >-\n"
+            "        星驰API-BlockScalar\n"
+            "      models:\n"
+            "        - name: \"not-a-provider-name\"\n"
+            "      keys:\n"
+            "        - api-key: \"sk-test-codex-001\"\n";
+        std::vector<std::string> ids;
+        CHECK(extract_matching_auth_ids(yaml, u8"星驰API", ids));
+        CHECK_EQ(ids.size(), size_t(1));
+        CHECK_EQ(ids[0], std::string("codex:apikey:68ef958fcde8"));
+
+        // Flow root mapping (valid YAML!)
+        std::string flow_root =
+            u8R"({"api-keys":{"codex":[{"name":"星驰API-Flow","base-url":"https://api.example-xc.test/v1","keys":[{"api-key":"sk-test-codex-001"}]}]}})";
+        ids.clear();
+        CHECK(extract_matching_auth_ids(flow_root, u8"星驰API", ids));
+        CHECK_EQ(ids.size(), size_t(1));
+        CHECK_EQ(ids[0], std::string("codex:apikey:68ef958fcde8"));
+
+        // Legacy sequence api-keys skipped cleanly + legacy top-level codex-api-key works
+        std::string legacy_yaml =
+            "api-keys:\n"
+            "  - client-key-1\n"
+            "codex-api-key:\n"
+            "  - name: \"星驰API-Legacy\"\n"
+            "    base-url: \"https://api.example-xc.test/v1\"\n"
+            "    api-key: \"sk-test-codex-001\"\n";
+        ids.clear();
+        CHECK(extract_matching_auth_ids(legacy_yaml, u8"星驰API", ids));
+        CHECK_EQ(ids.size(), size_t(1));
+        CHECK_EQ(ids[0], std::string("codex:apikey:68ef958fcde8"));
+    }
+
+    // 6. 200-level deep nested YAML succeeds iteratively without stack overflow or artificial depth cap
+    {
+        std::string deep = "deep_unrelated: ";
+        for (int i = 0; i < 200; ++i) deep += "[";
+        deep += "1";
+        for (int i = 0; i < 200; ++i) deep += "]";
+        deep += "\napi-keys:\n  codex:\n    - name: \"星驰API-Deep\"\n      base-url: \"https://api.example-xc.test/v1\"\n      keys:\n        - api-key: \"sk-test-codex-001\"\n";
+        std::vector<std::string> ids;
+        std::string err;
+        CHECK(extract_matching_auth_ids(deep, u8"星驰API", ids, &err));
+        CHECK_EQ(ids.size(), size_t(1));
+        CHECK_EQ(ids[0], std::string("codex:apikey:68ef958fcde8"));
+    }
+
+    // 7. Strict Fail-Closed on invalid/unsupported YAML constructs
+    {
+        const char* bad_yamls[] = {
+            "<html><body>502 Bad Gateway</body></html>",
+            "[1, 2, 3]",
+            "api-keys:\n  codex:\n    - name: \"unterminated",
+            "api-keys:\n\tcodex: []\n",
+            "a: *undefined_alias\n",
+            "a: &cyc\n  x: *cyc\n",
+            "? [a, b]\n: val\n",
+            "a: !custom_tag value\n",
+            "{unclosed: 1",
+            "api-keys: \"not_a_map_or_seq\"\n",
+            "api-keys:\n  codex:\n    - scalar_entry_not_map\n",
+            "api-keys:\n  codex:\n    - name: \"星驰API-BadKeys\"\n      base-url: \"https://a.test\"\n      keys: \"not_a_seq\"\n",
+            "api-keys:\n  claude:\n    - name: \"星驰API-BadHdrs\"\n      base-url: \"https://a.test\"\n      headers: [1, 2]\n",
+            "api-keys:\n  codex:\n    - name: [1, 2]\n      base-url: \"https://a.test\"\n      keys:\n        - api-key: \"k\"\n",
+            "api-keys:\n  codex:\n    - name: \"星驰API-BadBase\"\n      base-url: {a: 1}\n      keys:\n        - api-key: \"k\"\n",
+            "api-keys:\n  claude:\n    - name: \"星驰API-BadHdrVal\"\n      base-url: \"https://a.test\"\n      headers:\n        X-A: [1, 2]\n",
+            "api-keys:\n  codex:\n    - name: \"星驰API-BadPoolBool\"\n      base-url: \"https://a.test\"\n      connection-pool:\n        enabled: not_a_bool\n",
+            "api-keys:\n  codex:\n    - name: \"星驰API-BadPoolInt\"\n      base-url: \"https://a.test\"\n      connection-pool:\n        max-idle-conns-per-host: abc\n",
+        };
+        for (const char* bad : bad_yamls) {
+            std::vector<std::string> ids;
+            std::string err;
+            CHECK(!extract_matching_auth_ids(bad, u8"星驰API", ids, &err));
+            CHECK(!err.empty());
+        }
+    }
+}
+
+void test_rpc_bg_refresh_zero_traffic_and_lifecycle() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+
+    std::atomic<int64_t> fake_now{1000};
+    std::mutex mock_mu;
+    std::vector<std::string> all_logs;
+    std::atomic<int> host_auth_calls{0};
+    std::atomic<int> http_calls{0};
+    int mode = 0; // 0=conn fail, 1=yaml1, 2=yaml2(new provider), 3=http500, 4=bad yaml, 5=throw runtime_error, 6=throw bad_alloc
+
+    const std::string yaml_v1 =
+        "api-keys:\n"
+        "  codex:\n"
+        "    - name: \"星驰API-One\"\n"
+        "      base-url: \"https://api.example-xc.test/v1\"\n"
+        "      keys:\n"
+        "        - api-key: \"sk-test-codex-001\"\n";
+    const std::string yaml_v2 =
+        "api-keys:\n"
+        "  codex:\n"
+        "    - name: \"星驰API-One\"\n"
+        "      base-url: \"https://api.example-xc.test/v1\"\n"
+        "      keys:\n"
+        "        - api-key: \"sk-test-codex-001\"\n"
+        "    - name: \"星驰API-Two\"\n"
+        "      base-url: \"https://api.example-xc.test/v1\"\n"
+        "      keys:\n"
+        "        - api-key: \"sk-test-codex-002-new\"\n";
+
+    PluginCore core(
+        [&](std::string_view method, std::string_view req, std::string& resp) -> bool {
+            if (method == "host.log") {
+                std::lock_guard<std::mutex> lk(mock_mu);
+                all_logs.emplace_back(req);
+                resp = R"({"ok":true,"result":{}})";
+                return true;
+            }
+            if (method == "host.auth.get_runtime") {
+                host_auth_calls.fetch_add(1);
+                resp = R"({"ok":false,"error":{"code":"not_found","message":"not found"}})";
+                return true;
+            }
+            return false;
+        },
+        [&]() { return fake_now.load(); },
+        [&](std::string_view, std::string_view, std::shared_ptr<HttpCancelState>) -> LocalHttpResult {
+            http_calls.fetch_add(1);
+            int cur_mode = 0;
+            {
+                std::lock_guard<std::mutex> lk(mock_mu);
+                cur_mode = mode;
+            }
+            LocalHttpResult r;
+            if (cur_mode == 0) {
+                r.ok = false;
+                r.error_code = "conn_refused";
+                return r;
+            }
+            if (cur_mode == 1) {
+                r.ok = true;
+                r.status_code = 200;
+                r.body = yaml_v1;
+                return r;
+            }
+            if (cur_mode == 2) {
+                r.ok = true;
+                r.status_code = 200;
+                r.body = yaml_v2;
+                return r;
+            }
+            if (cur_mode == 3) {
+                r.ok = true;
+                r.status_code = 500;
+                r.body = "internal error";
+                return r;
+            }
+            if (cur_mode == 4) {
+                r.ok = true;
+                r.status_code = 200;
+                r.body = "<html>bad</html>";
+                return r;
+            }
+            if (cur_mode == 5) {
+                throw std::runtime_error("injected runtime_error");
+            }
+            throw std::bad_alloc();
+        });
+
+    auto wait_http_calls = [&](int target) -> bool {
+        for (int i = 0; i < 400; ++i) {
+            if (http_calls.load() >= target) return true;
+            Sleep(5);
+        }
+        return false;
+    };
+
+    // 1. Startup with mode=0 (port not ready yet): zero traffic triggers attempt #1, then 1s backoff retries
+    std::string cfg_b64 = base64_encode(
+        "management_url: \"http://127.0.0.1:8317\"\n"
+        "management_key: \"SECRET_MGMT_KEY_999\"\n"
+        "target_name_prefix: \"星驰API\"\n"
+        "target_auth_ids: \"manual:apikey:111111111111\"\n"
+        "refresh_interval_seconds: 60\n");
+    std::string out;
+    std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_b64 + "\"}";
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
+    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t0)
+              .count() < 200);
+    CHECK(wait_http_calls(1)); // zero-traffic startup refresh occurred!
+
+    // Advance 1s -> startup retry #2 (now switch to yaml_v1 so it succeeds)
+    {
+        std::lock_guard<std::mutex> lk(mock_mu);
+        mode = 1;
+    }
+    fake_now.fetch_add(2);
+    CHECK(wait_http_calls(2));
+    Sleep(30); // let commit finish
+
+    // Verify auto-detected codex:apikey:68ef958fcde8 folds WITHOUT calling host.auth.get_runtime!
+    std::string req_v1 = make_intercept_req_json("claude", "idx1", make_claude_tool_req(100), false,
+                                                 "codex:apikey:68ef958fcde8");
+    CHECK_EQ(core.handle_call("request.intercept_after", req_v1, out), 0);
+    CHECK_EQ(host_auth_calls.load(), 0);
+    {
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("result")->find("Body") != nullptr);
+    }
+
+    // Manual target_auth_ids also works (merged)
+    std::string req_manual = make_intercept_req_json("claude", "idxm", make_claude_tool_req(100), false,
+                                                     "manual:apikey:111111111111");
+    CHECK_EQ(core.handle_call("request.intercept_after", req_manual, out), 0);
+    {
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("result")->find("Body") != nullptr);
+    }
+
+    // Non-xingchi 200 turns passes through untouched
+    std::string req_other = make_intercept_req_json("claude", "idxo", make_claude_tool_req(200), false,
+                                                    "codex:apikey:ffffffffffff");
+    CHECK_EQ(core.handle_call("request.intercept_after", req_other, out), 0);
+    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
+
+    // 2. Switch server to yaml_v2 (new provider added without touching plugin config); advance 61s -> periodic refresh
+    {
+        std::lock_guard<std::mutex> lk(mock_mu);
+        mode = 2;
+    }
+    fake_now.fetch_add(61);
+    CHECK(wait_http_calls(3));
+    Sleep(30);
+
+    // Compute expected id for sk-test-codex-002-new
+    std::vector<std::string> v2_ids;
+    CHECK(extract_matching_auth_ids(yaml_v2, u8"星驰API", v2_ids));
+    CHECK_EQ(v2_ids.size(), size_t(2));
+    std::string req_v2_new = make_intercept_req_json("claude", "idx2", make_claude_tool_req(100), false, v2_ids[1]);
+    CHECK_EQ(core.handle_call("request.intercept_after", req_v2_new, out), 0);
+    {
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("result")->find("Body") != nullptr);
+    }
+
+    // 3. Failure preservation: HTTP 500, bad YAML, runtime_error, bad_alloc MUST keep existing auto list & keep thread alive!
+    for (int err_mode : {3, 4, 5, 6}) {
+        int prev_calls = http_calls.load();
+        {
+            std::lock_guard<std::mutex> lk(mock_mu);
+            mode = err_mode;
+        }
+        fake_now.fetch_add(61);
+        CHECK(wait_http_calls(prev_calls + 1));
+        Sleep(30);
+        // Existing auto-detected provider MUST still fold!
+        CHECK_EQ(core.handle_call("request.intercept_after", req_v2_new, out), 0);
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("result")->find("Body") != nullptr);
+    }
+
+    // 3b. Real bad_alloc injection during refresh preparation/candidate_set construction:
+    //     thread must survive, preserve old auto_auth_ids_, and recover on next refresh!
+    {
+        int prev_calls = http_calls.load();
+        {
+            std::lock_guard<std::mutex> lk(mock_mu);
+            mode = 1; // valid yaml_v1 (different hash from yaml_v2 so extract + candidate_set runs)
+        }
+        g_fail_after_n_allocs.store(1); // fail inside refresh_loop preparation or candidate_set
+        fake_now.fetch_add(61);
+        Sleep(80);
+        g_fail_after_n_allocs.store(-1);
+
+        // Existing v2 auto list MUST still be preserved!
+        CHECK_EQ(core.handle_call("request.intercept_after", req_v2_new, out), 0);
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("result")->find("Body") != nullptr);
+
+        // Background thread MUST still be alive and complete next refresh after recovery!
+        int calls_before_rec = http_calls.load();
+        {
+            std::lock_guard<std::mutex> lk(mock_mu);
+            mode = 1;
+        }
+        fake_now.fetch_add(61);
+        CHECK(wait_http_calls(calls_before_rec + 1));
+        Sleep(30);
+        (void)prev_calls;
+    }
+
+    // 4. Verify ZERO API key or management key leaked into any host.log call
+    {
+        std::lock_guard<std::mutex> lk(mock_mu);
+        CHECK(!all_logs.empty());
+        for (const auto& l : all_logs) {
+            CHECK(l.find("sk-test-codex-001") == std::string::npos);
+            CHECK(l.find("sk-test-codex-002-new") == std::string::npos);
+            CHECK(l.find("SECRET_MGMT_KEY_999") == std::string::npos);
+        }
+    }
+
+    // 5. Sustained bad_alloc during preparation MUST trigger one failed attempt, obey backoff
+    //    (zero tight-spin retries while fake_now is stationary), and complete shutdown() while
+    //    g_fail_new is STILL active!
+    {
+        int failed_before = g_failed_new_attempts.load();
+        g_fail_new.store(true);
+        fake_now.fetch_add(61);
+        // Wait (bounded) until at least one failed allocation actually occurred in background thread
+        for (int i = 0; i < 200 && g_failed_new_attempts.load() == failed_before; ++i) {
+            Sleep(5);
+        }
+        Sleep(20); // let catch/emit_log_nothrow finish its single failed attempt
+        int failed_after_first = g_failed_new_attempts.load();
+        // Hold 80ms with fake_now stationary: backoff must prevent any further allocation attempts!
+        Sleep(80);
+        int failed_after_hold = g_failed_new_attempts.load();
+
+        // Call core.shutdown() while g_fail_new is STILL true -> must return cleanly < 1000ms
+        auto t_sd = std::chrono::steady_clock::now();
+        core.shutdown();
+        auto sd_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t_sd)
+                         .count();
+        g_fail_new.store(false);
+
+        CHECK(failed_after_first > failed_before);
+        CHECK_EQ(failed_after_hold, failed_after_first);
+        CHECK(sd_ms < 1000);
+    }
+
+    // Idempotent plugin.shutdown after core.shutdown()
+    CHECK_EQ(core.handle_call("plugin.shutdown", "{}", out), 0);
+}
+
+void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+
+    WSADATA wsa{};
+    CHECK_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
+
+    // Stalled old server (bounded 4s hold) + healthy new server
+    std::atomic<bool> stalled_accepted{false};
+    LoopbackHttpStub stalled_stub([&](SOCKET, const std::string&) {
+        stalled_accepted.store(true);
+        for (int i = 0; i < 80; ++i) Sleep(50);
+    });
+    const std::string healthy_yaml =
+        "api-keys:\n"
+        "  codex:\n"
+        "    - name: \"星驰API-NewHealthy\"\n"
+        "      base-url: \"https://api.example-xc.test/v1\"\n"
+        "      keys:\n"
+        "        - api-key: \"sk-test-codex-001\"\n";
+    std::atomic<int> healthy_hits{0};
+    LoopbackHttpStub healthy_stub(
+        [&](SOCKET c, const std::string&) {
+            healthy_hits.fetch_add(1);
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(healthy_yaml.size()) +
+                               "\r\nConnection: close\r\n\r\n" + healthy_yaml;
+            send(c, resp.data(), static_cast<int>(resp.size()), 0);
+        },
+        4, 6000);
+
+    PluginCore core(
+        [](std::string_view, std::string_view, std::string& resp) {
+            resp = R"({"ok":true,"result":{}})";
+            return true;
+        },
+        nullptr); // Uses real async winhttp_local_get!
+
+    std::string cfg_stalled = base64_encode(
+        "management_url: \"" + stalled_stub.url("") + "\"\nmanagement_key: \"tok\"\n");
+    std::string out;
+    std::string reg_stalled = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_stalled + "\"}";
+    CHECK_EQ(core.handle_call("plugin.register", reg_stalled, out), 0);
+
+    // Wait for stalled server to accept connection
+    for (int i = 0; i < 200 && !stalled_accepted.load(); ++i) Sleep(10);
+    CHECK(stalled_accepted.load());
+
+    // While stalled HTTP is in-flight, BOTH matched AND unmatched request.intercept_after MUST return < 100ms!
+    auto t_req = std::chrono::steady_clock::now();
+    CHECK_EQ(core.handle_call("request.intercept_after",
+                              make_intercept_req_json("claude", "i1", make_claude_tool_req(100), false,
+                                                      "codex:apikey:68ef958fcde8"),
+                              out),
+             0);
+    CHECK_EQ(core.handle_call("request.intercept_after",
+                              make_intercept_req_json("claude", "i2", make_claude_tool_req(200), false,
+                                                      "codex:apikey:unmatched_non_xc"),
+                              out),
+             0);
+    CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
+    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t_req)
+              .count() < 100);
+
+    // Reconfigure to healthy server while old request is still stalled -> MUST cancel old request
+    // and fetch from healthy server WITHOUT waiting 4s for stalled_stub!
+    auto t_rec = std::chrono::steady_clock::now();
+    std::string cfg_healthy = base64_encode(
+        "management_url: \"" + healthy_stub.url("") + "\"\nmanagement_key: \"tok\"\n");
+    std::string rec_healthy = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_healthy + "\"}";
+    CHECK_EQ(core.handle_call("plugin.reconfigure", rec_healthy, out), 0);
+    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t_rec)
+              .count() < 100);
+
+    for (int i = 0; i < 200 && healthy_hits.load() == 0; ++i) Sleep(10);
+    CHECK(healthy_hits.load() >= 1);
+    auto rec_to_healthy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t_rec)
+                                 .count();
+    CHECK(rec_to_healthy_ms < 1500);
+    Sleep(30);
+
+    // New list from healthy server is now active
+    CHECK_EQ(core.handle_call("request.intercept_after",
+                              make_intercept_req_json("claude", "i1", make_claude_tool_req(100), false,
+                                                      "codex:apikey:68ef958fcde8"),
+                              out),
+             0);
+    {
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("result")->find("Body") != nullptr);
+    }
+
+    // Real shutdown() cancelling an in-flight stalled request (stalled mid-body read) < 1500ms!
+    {
+        std::atomic<bool> body_stalled{false};
+        std::atomic<bool> release_server{false};
+        LoopbackHttpStub body_stall_stub([&](SOCKET c, const std::string&) {
+            const char* hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nPART";
+            send(c, hdr, static_cast<int>(std::strlen(hdr)), 0);
+            body_stalled.store(true);
+            for (int i = 0; i < 200 && !release_server.load(); ++i) Sleep(20);
+        });
+        std::string cfg_stall2 = base64_encode(
+            "management_url: \"" + body_stall_stub.url("") + "\"\nmanagement_key: \"tok\"\n");
+        std::string rec_stall2 = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_stall2 + "\"}";
+        CHECK_EQ(core.handle_call("plugin.reconfigure", rec_stall2, out), 0);
+        for (int i = 0; i < 200 && !body_stalled.load(); ++i) Sleep(10);
+        CHECK(body_stalled.load());
+        Sleep(30);
+
+        auto t_sd = std::chrono::steady_clock::now();
+        CHECK_EQ(core.handle_call("plugin.shutdown", "{}", out), 0);
+        core.shutdown();
+        core.shutdown();
+        release_server.store(true);
+        CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t_sd)
+                  .count() < 1500);
+        CHECK_EQ(winhttp_active_handle_count(), 0);
+    }
+
+    WSACleanup();
+}
+
 } // namespace
 
 int main() {
+    test_sha256_vectors_and_secure_zero();
     test_base64_roundtrip_and_invalid();
     test_json_order_and_number_preservation();
     test_json_utf16_surrogate_and_escapes();
     test_json_invalid_and_deep_nesting();
     test_config_yaml_parsing();
     test_url_host_extraction();
+    test_local_http_async_no_proxy_and_cancel();
+    test_provider_autodetect_golden_and_yaml();
     test_fold_turn_thresholds_and_step();
     test_fold_cache_prefix_byte_identical();
     test_fold_tool_boundary_and_role_alternation();
@@ -1866,6 +2952,8 @@ int main() {
     test_rpc_cache_invalidation_generation_interleaving();
     test_rpc_selected_auth_id_exact_match();
     test_rpc_intercept_after_multi_format_and_error_fallback();
+    test_rpc_bg_refresh_zero_traffic_and_lifecycle();
+    test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel();
     test_dll_c_abi_end_to_end();
     test_dll_concurrent_reconfigure_and_shutdown();
 

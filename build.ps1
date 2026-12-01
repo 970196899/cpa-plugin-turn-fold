@@ -17,8 +17,11 @@ if (-not (Test-Path $Vcvars)) {
 
 $CoreSources = @(
     "src\base64.cpp",
+    "src\sha256.cpp",
     "src\json.cpp",
     "src\config.cpp",
+    "src\local_http.cpp",
+    "src\provider_autodetect.cpp",
     "src\folder.cpp",
     "src\plugin_core.cpp"
 ) | Where-Object { Test-Path (Join-Path $Root $_) } | ForEach-Object { "`"$_`"" }
@@ -31,8 +34,8 @@ if (-not $TestOnly) {
     if (-not (Test-Path $AbiPath)) {
         throw "src\plugin_abi.cpp not found"
     }
-    $DllOut = "build\xingchi-turn-fold-v0.1.1.dll"
-    $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags /LD $CoreList `"src\plugin_abi.cpp`" /Fo:build\ /Fe:`"$DllOut`" /link /NOLOGO"
+    $DllOut = "build\xingchi-turn-fold-v0.2.0.dll"
+    $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags /LD $CoreList `"src\plugin_abi.cpp`" /Fo:build\ /Fe:`"$DllOut`" /link /NOLOGO winhttp.lib"
     Write-Host "[BUILD] DLL -> $DllOut"
     cmd /c $DllCmd
     if ($LASTEXITCODE -ne 0) {
@@ -41,7 +44,7 @@ if (-not $TestOnly) {
 }
 
 $TestExe = "build\tests.exe"
-$TestCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags $CoreList `"tests\test_main.cpp`" /Fo:build\ /Fe:`"$TestExe`" /link /NOLOGO"
+$TestCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags $CoreList `"tests\test_main.cpp`" /Fo:build\ /Fe:`"$TestExe`" /link /NOLOGO winhttp.lib ws2_32.lib"
 Write-Host "[BUILD] Tests -> $TestExe"
 cmd /c $TestCmd
 if ($LASTEXITCODE -ne 0) {

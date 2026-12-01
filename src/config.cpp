@@ -4,6 +4,8 @@
 #include <cctype>
 #include <charconv>
 
+#include "sha256.hpp"
+
 namespace xctf {
 
 namespace {
@@ -221,6 +223,44 @@ PluginConfig parse_plugin_config_yaml(std::string_view yaml_text,
                 in_target_auth_ids_list = true;
             } else {
                 parse_auth_id_list_inline(val_raw);
+            }
+        } else if (key == "target_name_prefix") {
+            cfg.target_name_prefix = std::string(trim_ascii(val));
+        } else if (key == "management_url") {
+            std::string trimmed(trim_ascii(val));
+            while (!trimmed.empty() && trimmed.back() == '/') {
+                trimmed.pop_back();
+            }
+            std::string lower_prefix = to_lower_ascii(
+                std::string_view(trimmed).substr(0, std::min<size_t>(trimmed.size(), 8)));
+            bool valid_scheme = (lower_prefix.rfind("http://", 0) == 0 ||
+                                 lower_prefix.rfind("https://", 0) == 0);
+            if (!valid_scheme || extract_url_host(trimmed).empty()) {
+                if (warnings) {
+                    warnings->push_back(
+                        "invalid management_url in plugin config; falling back to http://127.0.0.1:8317");
+                }
+                cfg.management_url = "http://127.0.0.1:8317";
+            } else {
+                cfg.management_url = std::move(trimmed);
+            }
+        } else if (key == "management_key") {
+            ScopedStringZero val_guard(val);
+            if (!cfg.management_key.empty()) {
+                secure_zero(&cfg.management_key[0], cfg.management_key.size());
+                cfg.management_key.clear();
+            }
+            cfg.management_key = std::string(trim_ascii(val));
+        } else if (key == "refresh_interval_seconds") {
+            int parsed_iv = 0;
+            if (!parse_strict_int(val, parsed_iv) || parsed_iv <= 0) {
+                if (warnings) {
+                    warnings->push_back(
+                        "invalid refresh_interval_seconds in plugin config; falling back to 60");
+                }
+                cfg.refresh_interval_seconds = 60;
+            } else {
+                cfg.refresh_interval_seconds = parsed_iv;
             }
         } else if (key == "trigger_turns") {
             if (!parse_strict_int(val, parsed_trigger)) {
