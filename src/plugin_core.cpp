@@ -169,8 +169,8 @@ std::string PluginCore::build_register_result_json() const {
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string("xingchi-turn-fold"));
     meta.set("Version", JsonValue::make_string("0.1.0"));
-    meta.set("Author", JsonValue::make_string("local"));
-    meta.set("GitHubRepository", JsonValue::make_string("https://github.com/local/cpa-plugin-turn-fold"));
+    meta.set("Author", JsonValue::make_string("970196899"));
+    meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
 
     JsonValue fields = JsonValue::make_array();

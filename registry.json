@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "xingchi-turn-fold",
+      "name": "Xingchi Turn Fold",
+      "description": "星驰 100 轮上限自动历史折叠插件：按选定凭据上游域名精确匹配（默认 api.xingchiapi.com），支持 Claude Messages、OpenAI Chat Completions 与 OpenAI Responses/Codex 三大协议，95 轮触发、留 40 轮（步长 55），原文无损折叠并保持缓存前缀稳定。",
+      "author": "970196899",
+      "repository": "https://github.com/970196899/cpa-plugin-turn-fold",
+      "homepage": "https://github.com/970196899/cpa-plugin-turn-fold",
+      "license": "MIT",
+      "tags": [
+        "Interceptor",
+        "Claude",
+        "OpenAI",
+        "Codex"
+      ]
+    }
+  ]
+}
