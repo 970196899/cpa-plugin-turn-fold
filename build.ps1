@@ -34,7 +34,7 @@ if (-not $TestOnly) {
     if (-not (Test-Path $AbiPath)) {
         throw "src\plugin_abi.cpp not found"
     }
-    $DllOut = "build\xingchi-turn-fold-v0.2.0.dll"
+    $DllOut = "build\xingchi-turn-fold-v0.2.1.dll"
     $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags /LD $CoreList `"src\plugin_abi.cpp`" /Fo:build\ /Fe:`"$DllOut`" /link /NOLOGO winhttp.lib"
     Write-Host "[BUILD] DLL -> $DllOut"
     cmd /c $DllCmd

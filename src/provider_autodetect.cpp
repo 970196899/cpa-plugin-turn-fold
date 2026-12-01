@@ -637,8 +637,11 @@ std::string_view strip_inline_comment(std::string_view s) {
             }
             continue;
         }
-        if (c == '"') { in_dq = true; continue; }
-        if (c == '\'') { in_sq = true; continue; }
+        bool at_token_start = (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' ||
+                               s[i - 1] == ':' || s[i - 1] == ',' || s[i - 1] == '[' ||
+                               s[i - 1] == '{');
+        if (at_token_start && c == '"') { in_dq = true; continue; }
+        if (at_token_start && c == '\'') { in_sq = true; continue; }
         if (c == '#' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t')) {
             return s.substr(0, i);
         }
@@ -1007,8 +1010,8 @@ bool find_mapping_colon(std::string_view content, size_t& out_colon) {
             }
             continue;
         }
-        if (c == '"') { in_dq = true; continue; }
-        if (c == '\'') { in_sq = true; continue; }
+        if (i == 0 && c == '"') { in_dq = true; continue; }
+        if (i == 0 && c == '\'') { in_sq = true; continue; }
         if (c == '{') { ++brace_depth; continue; }
         if (c == '}' && brace_depth > 0) { --brace_depth; continue; }
         if (c == '[') { ++bracket_depth; continue; }

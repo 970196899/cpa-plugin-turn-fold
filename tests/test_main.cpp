@@ -1371,7 +1371,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK_EQ(sv, int64_t(7));
     const JsonValue* meta = res->find("metadata");
     CHECK(meta && meta->find("Name") && !meta->find("Name")->as_string().empty());
-    CHECK(meta && meta->find("Version") && meta->find("Version")->as_string() == "0.2.0");
+    CHECK(meta && meta->find("Version") && meta->find("Version")->as_string() == "0.2.1");
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 8);
@@ -1734,9 +1734,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.1.dll";
     }
-    return "build\\xingchi-turn-fold-v0.2.0.dll";
+    return "build\\xingchi-turn-fold-v0.2.1.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2451,6 +2451,11 @@ void test_provider_autodetect_golden_and_yaml() {
     //    models[].name immunity, legacy top-level & v8 override, legacy sequence api-keys skipped
     {
         std::string yaml =
+            "plugins:\n"
+            "  configs:\n"
+            "    other-plugin:\n"
+            "      custom_mappings:\n"
+            "        Anthropic's: Antigravity's\n"
             "defaults: &xc_base\n"
             "  base-url: |-\n"
             "    https://api.example-xc.test/v1\n"
