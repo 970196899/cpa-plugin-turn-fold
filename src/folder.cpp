@@ -63,6 +63,24 @@ bool is_image_block_type(std::string_view t) {
 // Thinking/reasoning blocks are dropped; ONLY image blocks become "[图片已省略]";
 // text/input_text/output_text blocks output verbatim text; all other blocks (including document/file/input_file)
 // output their full compact original JSON so no field (such as context/title/source) is ever lost.
+std::string render_content_blocks(const JsonValue& content, bool claude_mode);
+
+std::string render_claude_tool_result(const JsonValue& block) {
+    std::string id = get_str_or_empty(block, "tool_use_id");
+    const JsonValue* is_err_v = block.find("is_error");
+    bool is_err = is_err_v && is_err_v->is_bool() && is_err_v->as_bool();
+    std::string rendered = std::string(u8"[工具结果 tool_use_id=") + id + "]";
+    if (is_err) {
+        rendered += std::string(u8" [错误]");
+    }
+    const JsonValue* content = block.find("content");
+    std::string body = content ? render_content_blocks(*content, false) : std::string();
+    if (!body.empty()) {
+        rendered += "\n" + body;
+    }
+    return rendered;
+}
+
 std::string render_content_blocks(const JsonValue& content, bool claude_mode) {
     if (content.is_null()) {
         return {};
@@ -118,19 +136,7 @@ std::string render_content_blocks(const JsonValue& content, bool claude_mode) {
             continue;
         }
         if (claude_mode && t == "tool_result") {
-            std::string id = get_str_or_empty(blk, "tool_use_id");
-            const JsonValue* is_err_v = blk.find("is_error");
-            bool is_err = (is_err_v && is_err_v->is_bool() && is_err_v->as_bool());
-            std::string hdr = std::string(u8"[工具结果 tool_use_id=") + id + "]";
-            if (is_err) {
-                hdr += std::string(u8" [错误]");
-            }
-            const JsonValue* rc = blk.find("content");
-            std::string body = rc ? render_content_blocks(*rc, false) : std::string();
-            if (!body.empty()) {
-                hdr += "\n" + body;
-            }
-            push_part(hdr);
+            push_part(render_claude_tool_result(blk));
             continue;
         }
         // Any other block (document, file, input_file, refusal, etc.): preserve full compact original JSON
@@ -263,17 +269,23 @@ FoldResult fold_claude_messages(JsonValue& root, const PluginConfig& cfg) {
         }
     }
 
-    // Retained tail safety check: no tool_result may reference any folded tool_use_id
+    // Textualize delayed tool results in the retained tail while preserving each block slot.
     for (size_t i = next_assistant_idx; i < msgs.size(); ++i) {
-        const JsonValue* content = msgs[i].find("content");
+        JsonValue* content = msgs[i].find("content");
         if (content && content->is_array()) {
-            for (const auto& blk : content->as_array()) {
+            for (auto& blk : content->as_array()) {
                 if (blk.is_object() && get_str_or_empty(blk, "type") == "tool_result") {
                     const std::string* tid = get_str(blk, "tool_use_id");
-                    if (tid && folded_tool_ids.find(*tid) != folded_tool_ids.end()) {
+                    if (!tid || tid->empty()) {
                         res.status = FoldStatus::ParseError;
-                        res.error = "claude retained tail contains delayed tool_result for folded tool_use_id";
+                        res.error = "claude retained tool_result requires a nonempty string tool_use_id";
                         return res;
+                    }
+                    if (folded_tool_ids.find(*tid) != folded_tool_ids.end()) {
+                        JsonValue text_block = JsonValue::make_object();
+                        text_block.set("type", JsonValue::make_string("text"));
+                        text_block.set("text", JsonValue::make_string(render_claude_tool_result(blk)));
+                        blk = std::move(text_block);
                     }
                 }
             }
@@ -344,6 +356,13 @@ FoldResult fold_claude_messages(JsonValue& root, const PluginConfig& cfg) {
 // ============================================================================
 // 4.3 OpenAI Chat Completions / Compatible (SourceFormat == "openai")
 // ============================================================================
+std::string render_chat_tool_result(const JsonValue& msg) {
+    std::string id = get_str_or_empty(msg, "tool_call_id");
+    const JsonValue* content = msg.find("content");
+    std::string body = content ? render_content_blocks(*content, false) : std::string();
+    return std::string(u8"[工具结果 tool_call_id=") + id + "]\n" + body;
+}
+
 FoldResult fold_openai_chat(JsonValue& root, const PluginConfig& cfg) {
     FoldResult res;
     JsonValue* msgs_val = root.find("messages");
@@ -495,16 +514,28 @@ FoldResult fold_openai_chat(JsonValue& root, const PluginConfig& cfg) {
         return res;
     }
 
-    // Retained tail safety check: no delayed tool_call_id from folded range, strict legacy function pairing
+    // 原位转换迟到的工具结果，旧式 function 仍按原规则配对。
     std::string pending_retained_legacy_fn;
     for (size_t i = retain_start; i < msgs.size(); ++i) {
         std::string role = get_str_or_empty(msgs[i], "role");
         if (role == "tool") {
             const std::string* tcid = get_str(msgs[i], "tool_call_id");
-            if (tcid && folded_tool_ids.find(*tcid) != folded_tool_ids.end()) {
+            if (!tcid || tcid->empty()) {
                 res.status = FoldStatus::ParseError;
-                res.error = "openai chat retained tail contains delayed tool message for folded call";
+                res.error = "openai chat retained tool message requires a nonempty string tool_call_id";
                 return res;
+            }
+            const JsonValue* content = msgs[i].find("content");
+            if (!content || (!content->is_string() && !content->is_array())) {
+                res.status = FoldStatus::ParseError;
+                res.error = "openai chat retained tool message requires string or array content";
+                return res;
+            }
+            if (folded_tool_ids.find(*tcid) != folded_tool_ids.end()) {
+                JsonValue user = JsonValue::make_object();
+                user.set("role", JsonValue::make_string("user"));
+                user.set("content", JsonValue::make_string(render_chat_tool_result(msgs[i])));
+                msgs[i] = std::move(user);
             }
         } else if (role == "assistant") {
             if (!pending_retained_legacy_fn.empty()) {
@@ -583,9 +614,7 @@ FoldResult fold_openai_chat(JsonValue& root, const PluginConfig& cfg) {
                 append_line(transcript, std::string(u8"[工具调用 name=") + name + "]\n" + args);
             }
         } else if (role == "tool") {
-            std::string tcid = get_str_or_empty(m, "tool_call_id");
-            std::string body = content ? render_content_blocks(*content, false) : std::string();
-            append_line(transcript, std::string(u8"[工具结果 tool_call_id=") + tcid + "]\n" + body);
+            append_line(transcript, render_chat_tool_result(m));
         } else if (role == "function") {
             std::string name = get_str_or_empty(m, "name");
             std::string body = content ? render_content_blocks(*content, false) : std::string();
@@ -604,7 +633,7 @@ FoldResult fold_openai_chat(JsonValue& root, const PluginConfig& cfg) {
     }
     transcript += fold_footer(F);
 
-    // Output: leading system/developer -> independent folded user message -> retained tail untouched
+    // 输出：前置 system/developer 消息、独立折叠消息、按原顺序保留的尾部消息。
     JsonValue new_msgs = JsonValue::make_array();
     for (size_t i = 0; i < prefix_end; ++i) {
         new_msgs.as_array().push_back(std::move(msgs[i]));
@@ -663,6 +692,26 @@ RespItemKind classify_responses_item(const JsonValue& item) {
         return RespItemKind::ToolOutput;
     }
     return RespItemKind::Unsupported;
+}
+
+std::string render_responses_tool_output(const JsonValue& item) {
+    std::string id = get_str_or_empty(item, "call_id");
+    const JsonValue* output = item.find("output");
+    std::string body = output ? render_content_blocks(*output, false) : std::string();
+    return std::string(u8"[工具结果 call_id=") + id + "]\n" + body;
+}
+
+JsonValue make_responses_user_text(std::string text) {
+    JsonValue user = JsonValue::make_object();
+    user.set("type", JsonValue::make_string("message"));
+    user.set("role", JsonValue::make_string("user"));
+    JsonValue content = JsonValue::make_array();
+    JsonValue block = JsonValue::make_object();
+    block.set("type", JsonValue::make_string("input_text"));
+    block.set("text", JsonValue::make_string(std::move(text)));
+    content.as_array().push_back(std::move(block));
+    user.set("content", std::move(content));
+    return user;
 }
 
 FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
@@ -800,14 +849,23 @@ FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
         }
     }
 
-    // Retained tail safety check: no ToolOutput may reference any folded call_id
+    // 引用已折叠调用的结果改为文本，保持输入顺序。
     for (size_t i = retain_start; i < inp.size(); ++i) {
         if (kinds[i] == RespItemKind::ToolOutput) {
             const std::string* cid = get_str(inp[i], "call_id");
-            if (cid && folded_call_ids.find(*cid) != folded_call_ids.end()) {
+            if (!cid || cid->empty()) {
                 res.status = FoldStatus::ParseError;
-                res.error = "openai responses retained tail contains delayed tool output for folded call_id";
+                res.error = "openai responses retained tool output requires a nonempty string call_id";
                 return res;
+            }
+            const JsonValue* output = inp[i].find("output");
+            if (!output || (!output->is_string() && !output->is_array())) {
+                res.status = FoldStatus::ParseError;
+                res.error = "openai responses retained tool output requires string or array output";
+                return res;
+            }
+            if (folded_call_ids.find(*cid) != folded_call_ids.end()) {
+                inp[i] = make_responses_user_text(render_responses_tool_output(inp[i]));
             }
         }
     }
@@ -856,13 +914,9 @@ FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
                             std::string(u8"[工具调用 name=") + name + " call_id=" + cid + "]\n" + payload);
                 break;
             }
-            case RespItemKind::ToolOutput: {
-                std::string cid = get_str_or_empty(it, "call_id");
-                const JsonValue* ov = it.find("output");
-                std::string body = ov ? render_content_blocks(*ov, false) : std::string();
-                append_line(transcript, std::string(u8"[工具结果 call_id=") + cid + "]\n" + body);
+            case RespItemKind::ToolOutput:
+                append_line(transcript, render_responses_tool_output(it));
                 break;
-            }
             case RespItemKind::UserMsg: {
                 const JsonValue* content = it.find("content");
                 if (content && !content->is_null()) {
@@ -889,23 +943,11 @@ FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
     }
     transcript += fold_footer(F);
 
-    // Output: leading system/developer -> independent folded user item -> retained tail untouched
     JsonValue new_inp = JsonValue::make_array();
     for (size_t i = 0; i < prefix_end; ++i) {
         new_inp.as_array().push_back(std::move(inp[i]));
     }
-    {
-        JsonValue folded_user = JsonValue::make_object();
-        folded_user.set("type", JsonValue::make_string("message"));
-        folded_user.set("role", JsonValue::make_string("user"));
-        JsonValue ucontent = JsonValue::make_array();
-        JsonValue iblk = JsonValue::make_object();
-        iblk.set("type", JsonValue::make_string("input_text"));
-        iblk.set("text", JsonValue::make_string(std::move(transcript)));
-        ucontent.as_array().push_back(std::move(iblk));
-        folded_user.set("content", std::move(ucontent));
-        new_inp.as_array().push_back(std::move(folded_user));
-    }
+    new_inp.as_array().push_back(make_responses_user_text(std::move(transcript)));
     for (size_t i = retain_start; i < inp.size(); ++i) {
         new_inp.as_array().push_back(std::move(inp[i]));
     }

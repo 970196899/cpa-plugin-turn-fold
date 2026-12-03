@@ -736,8 +736,8 @@ void test_fold_tool_boundary_and_role_alternation() {
         CHECK(res.status == FoldStatus::ParseError);
     }
 
-    // 6. Delayed tool_result in retained tail referencing folded tool_use_id -> ParseError
-    {
+    // 6. 已折叠调用的迟到结果必须在保留区原位转成文本。
+    [&]() {
         std::string req = R"({
             "model":"gpt-6.1-sol",
             "messages":[
@@ -752,8 +752,68 @@ void test_fold_tool_boundary_and_role_alternation() {
             ]
         })";
         auto res = fold_request_body("claude", req, cfg);
-        CHECK(res.status == FoldStatus::ParseError);
-    }
+        CHECK(res.status == FoldStatus::Folded);
+        CHECK_EQ(res.total_turns, 4);
+        CHECK_EQ(res.folded_turns, 2);
+        JsonValue root;
+        bool parsed = json_parse(res.body, root);
+        CHECK(parsed);
+        if (!parsed) return;
+        const auto& msgs = root.find("messages")->as_array();
+        CHECK_EQ(msgs.size(), size_t(4));
+        if (msgs.size() != 4) return;
+        CHECK_EQ(json_stringify(msgs[2]),
+                 std::string(R"({"role":"user","content":[{"type":"text","text":"[工具结果 tool_use_id=t1]\nlate"}]})"));
+        CHECK(msgs[0].find("content")->as_array()[0].find("text")->as_string().find("late") == std::string::npos);
+    }();
+
+    // 7. 错误结果转换后，同条消息中的正常结果、文本、文档和元数据保持不变。
+    [&]() {
+        std::string req = u8R"({
+            "model":"gpt-6.1-sol",
+            "messages":[
+                {"role":"user","content":"u0"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"fn","input":{}}]},
+                {"role":"user","content":"u1"},
+                {"role":"assistant","content":"a2"},
+                {"role":"user","content":"u2"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"keep","name":"fn","input":{}}]},
+                {"role":"user","sentinel":"message_kept","content":[
+                    {"type":"tool_result","tool_use_id":"keep","content":"normal","sentinel":"result_kept"},
+                    {"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[{"type":"text","text":"甲"},{"type":"text","text":"乙"}]},
+                    {"type":"text","text":"follow_up","cache_control":{"type":"ephemeral"}},
+                    {"type":"document","context":"kept_context","source":{"type":"text","data":"document_body"}}
+                ]},
+                {"role":"assistant","content":"a4"}
+            ]
+        })";
+        auto res = fold_request_body("claude", req, cfg);
+        CHECK(res.status == FoldStatus::Folded);
+        CHECK_EQ(res.total_turns, 4);
+        CHECK_EQ(res.folded_turns, 2);
+        JsonValue root, original;
+        bool parsed = json_parse(res.body, root) && json_parse(req, original);
+        CHECK(parsed);
+        if (!parsed) return;
+        const auto& msgs = root.find("messages")->as_array();
+        const auto& input = original.find("messages")->as_array();
+        CHECK_EQ(msgs.size(), size_t(4));
+        if (msgs.size() != 4) return;
+        CHECK_EQ(json_stringify(msgs[1]), json_stringify(input[5]));
+        CHECK_EQ(json_stringify(msgs[3]), json_stringify(input[7]));
+        CHECK_EQ(msgs[2].find("role")->as_string(), std::string("user"));
+        CHECK_EQ(msgs[2].find("sentinel")->as_string(), std::string("message_kept"));
+        const auto& blocks = msgs[2].find("content")->as_array();
+        const auto& before = input[6].find("content")->as_array();
+        CHECK_EQ(blocks.size(), size_t(4));
+        if (blocks.size() != 4) return;
+        CHECK_EQ(json_stringify(blocks[1]),
+                 std::string(u8R"({"type":"text","text":"[工具结果 tool_use_id=t1] [错误]\n甲\n乙"})"));
+        for (size_t i : {size_t(0), size_t(2), size_t(3)}) {
+            CHECK_EQ(json_stringify(blocks[i]), json_stringify(before[i]));
+        }
+        CHECK(msgs[0].find("content")->as_array()[0].find("text")->as_string().find(u8"甲") == std::string::npos);
+    }();
 }
 
 void test_fold_content_fidelity_and_filtering() {
@@ -1064,7 +1124,7 @@ void test_fold_openai_chat_boundary_fidelity_and_fallback() {
         })";
         CHECK(fold_request_body("openai", req_unknown_tc, cfg).status == FoldStatus::ParseError);
     }
-    {
+    [&]() {
         std::string req_delayed_tc = R"({
             "model":"gpt-6.1-sol",
             "messages":[
@@ -1074,8 +1134,57 @@ void test_fold_openai_chat_boundary_fidelity_and_fallback() {
                 {"role":"tool","tool_call_id":"c1","content":"late_out"}
             ]
         })";
-        CHECK(fold_request_body("openai", req_delayed_tc, cfg).status == FoldStatus::ParseError);
-    }
+        auto res = fold_request_body("openai", req_delayed_tc, cfg);
+        CHECK(res.status == FoldStatus::Folded);
+        CHECK_EQ(res.total_turns, 2);
+        CHECK_EQ(res.folded_turns, 1);
+        JsonValue root;
+        bool parsed = json_parse(res.body, root);
+        CHECK(parsed);
+        if (!parsed) return;
+        const auto& msgs = root.find("messages")->as_array();
+        CHECK_EQ(msgs.size(), size_t(3));
+        if (msgs.size() != 3) return;
+        CHECK_EQ(json_stringify(msgs[2]),
+                 std::string(R"({"role":"user","content":"[工具结果 tool_call_id=c1]\nlate_out"})"));
+        CHECK(msgs[0].find("content")->as_string().find("late_out") == std::string::npos);
+    }();
+
+    // 5. 延迟调用结果就地文本化，正常配对结果和其余保留消息不变。
+    [&]() {
+        std::string req = R"({
+            "model":"gpt-6.1-sol",
+            "messages":[
+                {"role":"user","content":"u0"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"old_fn","arguments":"{}"}}]},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"keep","type":"function","function":{"name":"current_fn","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"keep","content":"normal_out","sentinel":"normal_tool_kept"},
+                {"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"late text"},{"type":"file","context":"TOOL_FILE_CTX","data":"raw"}]},
+                {"role":"user","name":"client_a","content":"tail_user"}
+            ]
+        })";
+        auto res = fold_request_body("openai", req, cfg);
+        CHECK(res.status == FoldStatus::Folded);
+        CHECK_EQ(res.total_turns, 2);
+        CHECK_EQ(res.folded_turns, 1);
+        JsonValue root, original;
+        bool parsed = json_parse(res.body, root) && json_parse(req, original);
+        CHECK(parsed);
+        if (!parsed) return;
+        const auto& msgs = root.find("messages")->as_array();
+        const auto& input = original.find("messages")->as_array();
+        CHECK_EQ(msgs.size(), size_t(5));
+        if (msgs.size() != 5) return;
+        CHECK_EQ(json_stringify(msgs[1]), json_stringify(input[2]));
+        CHECK_EQ(json_stringify(msgs[2]), json_stringify(input[3]));
+        CHECK_EQ(json_stringify(msgs[4]), json_stringify(input[5]));
+        const std::string expected =
+            u8"{\"role\":\"user\",\"content\":\"[工具结果 tool_call_id=c1]\\nlate text\\n"
+            "{\\\"type\\\":\\\"file\\\",\\\"context\\\":\\\"TOOL_FILE_CTX\\\",\\\"data\\\":\\\"raw\\\"}\"}";
+        CHECK_EQ(json_stringify(msgs[3]), expected);
+        CHECK(msgs[0].find("content")->as_string().find("late text") == std::string::npos);
+        CHECK(msgs[3].find("tool_call_id") == nullptr);
+    }();
 
     // 4. Delayed legacy role:"function" in retained tail -> ParseError
     {
@@ -1296,7 +1405,7 @@ void test_fold_openai_responses_boundary_fidelity_and_fallback() {
         CHECK(fold_request_body("openai-response", req2, cfg).status == FoldStatus::ParseError);
     }
 
-    // 3. Missing call_id, unknown call_id, out-of-order output after user, delayed output -> ParseError
+    // 3. 缺失调用 ID、未知边界 ID 或边界结果乱序仍返回 ParseError。
     {
         std::string req_no_cid = R"({"input":[{"type":"function_call","name":"f","arguments":"{}"},{"type":"message","role":"assistant","content":"a2"}]})";
         CHECK(fold_request_body("openai-response", req_no_cid, cfg).status == FoldStatus::ParseError);
@@ -1304,15 +1413,59 @@ void test_fold_openai_responses_boundary_fidelity_and_fallback() {
         CHECK(fold_request_body("openai-response", req_unk_cid, cfg).status == FoldStatus::ParseError);
         std::string req_ooo = R"({"input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"message","role":"user","content":"u1"},{"type":"function_call_output","call_id":"c1","output":"x"},{"type":"message","role":"assistant","content":"a2"}]})";
         CHECK(fold_request_body("openai-response", req_ooo, cfg).status == FoldStatus::ParseError);
-        std::string req_delayed = R"({
-            "input":[
-                {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
-                {"type":"message","role":"user","content":"u1"},
-                {"type":"message","role":"assistant","content":"a2"},
-                {"type":"function_call_output","call_id":"c1","output":"late"}
-            ]
-        })";
-        CHECK(fold_request_body("openai-response", req_delayed, cfg).status == FoldStatus::ParseError);
+    }
+
+    // 4. 两个入口均须转换迟到输出，对应保留调用的正常输出不变。
+    const std::string_view function_result = R"({
+        "input":[
+            {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+            {"type":"message","role":"user","content":"u1"},
+            {"type":"message","role":"assistant","content":"a2"},
+            {"type":"function_call_output","call_id":"c1","output":"late"}
+        ]
+    })";
+    const std::string_view mixed_results = R"({
+        "input":[
+            {"type":"custom_tool_call","call_id":"c1","name":"old_fn","input":"body"},
+            {"type":"message","role":"user","content":"u1"},
+            {"type":"function_call","call_id":"keep","name":"current_fn","arguments":"{}"},
+            {"type":"function_call_output","call_id":"keep","output":"normal","sentinel":"result_kept"},
+            {"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"late text"},{"type":"document","context":"OUT_DOC_CTX","source":{"type":"text","data":"document_body"}}]},
+            {"type":"message","role":"user","content":"tail_user"}
+        ]
+    })";
+    const std::string expected_function =
+        u8R"({"type":"message","role":"user","content":[{"type":"input_text","text":"[工具结果 call_id=c1]\nlate"}]})";
+    const std::string expected_custom =
+        u8R"({"type":"message","role":"user","content":[{"type":"input_text","text":"[工具结果 call_id=c1]\nlate text\n{\"type\":\"document\",\"context\":\"OUT_DOC_CTX\",\"source\":{\"type\":\"text\",\"data\":\"document_body\"}}"}]})";
+    auto check_delayed_output = [&](std::string_view format, std::string_view req, size_t output_idx,
+                                    const std::string& expected) {
+        const auto res = fold_request_body(format, req, cfg);
+        check(res.status == FoldStatus::Folded, "res.status == FoldStatus::Folded", __FILE__, __LINE__,
+              std::string(format) + ": " + res.error);
+        CHECK_EQ(res.total_turns, 2);
+        CHECK_EQ(res.folded_turns, 1);
+        JsonValue root, original;
+        bool parsed = json_parse(res.body, root) && json_parse(req, original);
+        CHECK(parsed);
+        if (!parsed) return;
+        const JsonValue* output = root.find("input");
+        CHECK(output && output->is_array());
+        if (!output || !output->is_array()) return;
+        const auto& inp = output->as_array();
+        const auto& before = original.find("input")->as_array();
+        CHECK_EQ(inp.size(), before.size());
+        if (inp.size() != before.size()) return;
+        CHECK_EQ(json_stringify(inp[output_idx]), expected);
+        CHECK(inp[output_idx].find("call_id") == nullptr && inp[output_idx].find("output") == nullptr);
+        CHECK(json_stringify(inp[0]).find("late") == std::string::npos);
+        for (size_t i = 1; i < inp.size(); ++i) {
+            if (i != output_idx) CHECK_EQ(json_stringify(inp[i]), json_stringify(before[i]));
+        }
+    };
+    for (std::string_view format : {"openai-response", "codex"}) {
+        check_delayed_output(format, function_result, 3, expected_function);
+        check_delayed_output(format, mixed_results, 4, expected_custom);
     }
 }
 
@@ -1371,7 +1524,9 @@ void test_rpc_register_and_reconfigure() {
     CHECK_EQ(sv, int64_t(7));
     const JsonValue* meta = res->find("metadata");
     CHECK(meta && meta->find("Name") && !meta->find("Name")->as_string().empty());
-    CHECK(meta && meta->find("Version") && meta->find("Version")->as_string() == "0.2.1");
+    const JsonValue* version = meta ? meta->find("Version") : nullptr;
+    CHECK(version && version->is_string());
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.2"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 8);
@@ -1641,6 +1796,161 @@ void test_rpc_intercept_after_multi_format_and_error_fallback() {
              0);
     CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
     CHECK(log_calls > logs_before2);
+
+    PluginConfig small_cfg;
+    small_cfg.trigger_turns = 2;
+    small_cfg.keep_turns = 1;
+    const std::string small_reg = std::string(R"({"schema_version":7,"config_yaml":")") +
+        base64_encode("target_auth_ids: \"codex:apikey:xc_multi_0001\"\ntrigger_turns: 2\nkeep_turns: 1\n") + "\"}";
+    CHECK_EQ(core.handle_call("plugin.reconfigure", small_reg, out), 0);
+
+    struct Fixture {
+        const char* format;
+        const char* array_key;
+        const char* id_key;
+        const char* body_key;
+        const char* output_type;
+        const char* base;
+    };
+    const Fixture fixtures[] = {
+        {"claude", "messages", "tool_use_id", "content", "tool_result", R"({"messages":[
+            {"role":"user","content":"u0"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"old","name":"f","input":{}}]},
+            {"role":"assistant","content":"a2"}
+        ]})"},
+        {"openai", "messages", "tool_call_id", "content", "tool", R"({"messages":[
+            {"role":"user","content":"u0"},
+            {"role":"assistant","tool_calls":[
+                {"id":"old","type":"function","function":{"name":"f","arguments":"{}"}},
+                {"id":"old_bad","type":"function","function":{"name":"f","arguments":"{}"}}
+            ]},
+            {"role":"assistant","tool_calls":[{"id":"keep","type":"function","function":{"name":"f","arguments":"{}"}}]}
+        ]})"},
+        {"openai-response", "input", "call_id", "output", "function_call_output", R"({"input":[
+            {"type":"function_call","call_id":"old","name":"f","arguments":"{}"},
+            {"type":"function_call","call_id":"old_bad","name":"f","arguments":"{}"},
+            {"type":"message","role":"assistant","content":"a2"},
+            {"type":"function_call","call_id":"keep","name":"f","arguments":"{}"}
+        ]})"},
+        {"openai-response", "input", "call_id", "output", "custom_tool_call_output", R"({"input":[
+            {"type":"custom_tool_call","call_id":"old","name":"f","input":"raw"},
+            {"type":"custom_tool_call","call_id":"old_bad","name":"f","input":"raw"},
+            {"type":"message","role":"assistant","content":"a2"},
+            {"type":"custom_tool_call","call_id":"keep","name":"f","input":"raw"}
+        ]})"},
+    };
+    auto check_fallbacks = [&](const Fixture& fixture, std::string_view format) {
+        const bool claude = format == "claude";
+        const bool chat = format == "openai";
+        JsonValue base;
+        const bool parsed = json_parse(fixture.base, base);
+        CHECK(parsed);
+        if (!parsed) return;
+        auto make_output = [&](const JsonValue* id, const JsonValue* body) {
+            JsonValue result = JsonValue::make_object();
+            result.set(chat ? "role" : "type", JsonValue::make_string(fixture.output_type));
+            if (id) result.set(fixture.id_key, *id);
+            if (body) result.set(fixture.body_key, *body);
+            result.set("sentinel", JsonValue::make_string("result_kept"));
+            if (!claude) return result;
+            JsonValue user = JsonValue::make_object();
+            user.set("role", JsonValue::make_string("user"));
+            JsonValue blocks = JsonValue::make_array();
+            blocks.as_array().push_back(std::move(result));
+            user.set("content", std::move(blocks));
+            return user;
+        };
+        const JsonValue old_id = JsonValue::make_string("old");
+        const JsonValue empty = JsonValue::make_string("");
+        const JsonValue old_output = make_output(&old_id, claude ? nullptr : &empty);
+        auto request_body = [&](bool include_old, const JsonValue* trailing) {
+            JsonValue root = base;
+            auto& items = root.find(fixture.array_key)->as_array();
+            if (include_old) items.push_back(old_output);
+            if (trailing) items.push_back(*trailing);
+            return " \n" + json_stringify(root) + "\n ";
+        };
+        auto intercept = [&](std::string_view raw, std::string& reply) {
+            return core.handle_call("request.intercept_after",
+                make_intercept_req_json(format, "xc", raw, false, "codex:apikey:xc_multi_0001"), reply);
+        };
+        auto check_unchanged = [&](const JsonValue& bad, const std::string& reason) {
+            for (bool include_old : {false, true}) {
+                const std::string label = std::string(format) + "/" + fixture.output_type + " " + reason +
+                                          (include_old ? " 在合法迟到结果之后" : " 单独出现");
+                const std::string raw = request_body(include_old, &bad);
+                const auto folded = fold_request_body(format, raw, small_cfg);
+                CHECK_EQ(folded.total_turns, 2);
+                check(folded.status == FoldStatus::ParseError && folded.body.empty(),
+                      "ParseError with no replacement body", __FILE__, __LINE__, label);
+                const int before_log = log_calls;
+                std::string reply;
+                CHECK_EQ(intercept(raw, reply), 0);
+                check(reply == R"({"ok":true,"result":{}})", "exact empty RPC envelope", __FILE__, __LINE__, label);
+                check(log_calls == before_log + 1, "one new warning", __FILE__, __LINE__, label);
+                if (log_calls == before_log + 1) {
+                    JsonValue logged;
+                    const bool log_parsed = json_parse(last_log, logged);
+                    CHECK(log_parsed);
+                    const auto* level = logged.find("level");
+                    const auto* message = logged.find("message");
+                    CHECK(level && level->is_string() && level->as_string() == "warn");
+                    CHECK(message && message->is_string() && message->as_string().find("parse/validation") != std::string::npos);
+                }
+            }
+        };
+        auto check_positive = [&](const JsonValue* trailing, bool retained_pair) {
+            std::string reply, decoded;
+            JsonValue envelope, root;
+            CHECK_EQ(intercept(request_body(true, trailing), reply), 0);
+            const JsonValue* result = json_parse(reply, envelope) ? envelope.find("result") : nullptr;
+            const JsonValue* body = result ? result->find("Body") : nullptr;
+            CHECK(body && body->is_string());
+            if (!body || !body->is_string()) return;
+            const bool decoded_ok = base64_decode(body->as_string(), decoded) && json_parse(decoded, root);
+            CHECK(decoded_ok);
+            const JsonValue* items = decoded_ok ? root.find(fixture.array_key) : nullptr;
+            const size_t tail_items = trailing ? 2 : 1;
+            CHECK(items && items->is_array() && items->as_array().size() > tail_items);
+            if (!items || !items->is_array() || items->as_array().size() <= tail_items) return;
+            const auto& tail = items->as_array();
+            const auto& old = tail[tail.size() - tail_items];
+            const JsonValue* role = old.find("role");
+            CHECK(role && role->as_string() == "user");
+            const JsonValue* text = old.find("content");
+            if (!chat) {
+                text = text && text->is_array() && text->as_array().size() == 1
+                    ? text->as_array()[0].find("text") : nullptr;
+            }
+            const std::string expected = std::string(u8"[工具结果 ") + fixture.id_key + "=old]" + (claude ? "" : "\n");
+            CHECK(text && text->is_string());
+            if (text && text->is_string()) CHECK_EQ(text->as_string(), expected);
+            if (retained_pair) CHECK_EQ(json_stringify(tail.back()), json_stringify(*trailing));
+        };
+
+        check_positive(nullptr, false);
+        const JsonValue number = JsonValue::make_int(7);
+        for (const JsonValue* id : {static_cast<const JsonValue*>(nullptr), &number, &empty}) {
+            check_unchanged(make_output(id, &empty), id ? "ID " + json_stringify(*id) : "缺失 ID");
+        }
+        if (claude) return;
+        const JsonValue null_body = JsonValue::make_null();
+        const JsonValue boolean = JsonValue::make_bool(true);
+        const JsonValue object = JsonValue::make_object();
+        for (const char* id : {"old_bad", "keep"}) {
+            const JsonValue valid_id = JsonValue::make_string(id);
+            const auto corrected = make_output(&valid_id, &empty);
+            check_positive(&corrected, std::string_view(id) == "keep");
+            for (const JsonValue* body : {static_cast<const JsonValue*>(nullptr), &null_body, &number, &boolean, &object}) {
+                check_unchanged(make_output(&valid_id, body),
+                                std::string(id) + (body ? " 正文 " + json_stringify(*body) : " 缺失正文"));
+            }
+        }
+    };
+    for (const auto& fixture : fixtures) {
+        check_fallbacks(fixture, fixture.format);
+        if (std::string_view(fixture.format) == "openai-response") check_fallbacks(fixture, "codex");
+    }
 }
 
 struct test_cliproxy_buffer {
@@ -1734,9 +2044,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.1.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.2.dll";
     }
-    return "build\\xingchi-turn-fold-v0.2.1.dll";
+    return "build\\xingchi-turn-fold-v0.2.2.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -1768,6 +2078,12 @@ void test_dll_c_abi_end_to_end() {
                              std::string(R"({"schema_version":7,"config_yaml":")") + dll_cfg + "\"}", rc);
     CHECK_EQ(rc, 0);
     CHECK(r.find("xingchi-turn-fold") != std::string::npos);
+    JsonValue registration;
+    const auto* registered = json_parse(r, registration) ? registration.find("result") : nullptr;
+    const auto* metadata = registered ? registered->find("metadata") : nullptr;
+    const auto* version = metadata ? metadata->find("Version") : nullptr;
+    CHECK(version && version->is_string());
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.2"));
 
     // intercept_before
     r = call_dll(plugin_api, "request.intercept_before", R"({"RequestID":"1"})", rc);
