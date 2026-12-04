@@ -224,12 +224,13 @@ FoldResult fold_claude_messages(JsonValue& root, const PluginConfig& cfg) {
     for (size_t i = k + 1; i < next_assistant_idx; ++i) {
         const auto& m = msgs[i];
         std::string role = get_str_or_empty(m, "role");
-        if (role != "user") {
+        const bool system_message = role == "system" || role == "developer";
+        if (role != "user" && !system_message) {
             res.status = FoldStatus::ParseError;
-            res.error = "unexpected non-user message in claude fold boundary";
+            res.error = "unexpected role in claude fold boundary";
             return res;
         }
-        // Check that boundary user message has ONLY role & content (no unknown message-level fields)
+        // 边界提示沿用用户消息的字段校验，不丢弃未知消息级字段。
         for (const auto& kv : m.as_object()) {
             if (kv.first != "role" && kv.first != "content") {
                 res.status = FoldStatus::ParseError;
@@ -240,8 +241,31 @@ FoldResult fold_claude_messages(JsonValue& root, const PluginConfig& cfg) {
         const JsonValue* content = m.find("content");
         if (!content) {
             res.status = FoldStatus::ParseError;
-            res.error = "claude boundary user message missing content";
+            res.error = "claude boundary message missing content";
             return res;
+        }
+        if (system_message) {
+            if (!content->is_string() && !content->is_array()) {
+                res.status = FoldStatus::ParseError;
+                res.error = "claude boundary system message has unsupported content type";
+                return res;
+            }
+            if (content->is_array()) {
+                for (const auto& block : content->as_array()) {
+                    if (!block.is_object()) continue;
+                    const std::string type = get_str_or_empty(block, "type");
+                    if (type == "tool_result" || type == "tool_use" || type == "tool_call") {
+                        res.status = FoldStatus::ParseError;
+                        res.error = "claude boundary system message contains a tool block";
+                        return res;
+                    }
+                }
+            }
+            JsonValue text_block = JsonValue::make_object();
+            text_block.set("type", JsonValue::make_string("text"));
+            text_block.set("text", JsonValue::make_string(std::string(u8"[系统]\n") + render_content_blocks(*content, true)));
+            boundary_remaining_blocks.push_back(std::move(text_block));
+            continue;
         }
         if (content->is_string()) {
             JsonValue tb = JsonValue::make_object();
@@ -311,7 +335,8 @@ FoldResult fold_claude_messages(JsonValue& root, const PluginConfig& cfg) {
             if (content) {
                 std::string rendered = render_content_blocks(*content, true);
                 if (!rendered.empty()) {
-                    append_line(transcript, std::string(u8"[用户]\n") + rendered);
+                    const bool system_message = role == "system" || role == "developer";
+                    append_line(transcript, std::string(system_message ? u8"[系统]\n" : u8"[用户]\n") + rendered);
                 }
             }
         }
@@ -487,7 +512,7 @@ FoldResult fold_openai_chat(JsonValue& root, const PluginConfig& cfg) {
                 }
                 pending_legacy_fn.clear();
                 fold_end = i + 1;
-            } else if (role == "user") {
+            } else if (role == "user" || role == "system" || role == "developer") {
                 if (!pending_legacy_fn.empty()) {
                     res.status = FoldStatus::ParseError;
                     res.error = "openai chat unclosed legacy function_call before boundary user";
@@ -501,9 +526,9 @@ FoldResult fold_openai_chat(JsonValue& root, const PluginConfig& cfg) {
                 return res;
             }
         } else {
-            if (role != "user") {
+            if (role != "user" && role != "system" && role != "developer") {
                 res.status = FoldStatus::ParseError;
-                res.error = "openai chat non-user message after boundary user: " + role;
+                res.error = "openai chat unexpected message after boundary text: " + role;
                 return res;
             }
         }
@@ -829,7 +854,7 @@ FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
                     return res;
                 }
                 fold_end = i + 1;
-            } else if (kinds[i] == RespItemKind::UserMsg) {
+            } else if (kinds[i] == RespItemKind::UserMsg || kinds[i] == RespItemKind::SystemMsg) {
                 seen_user = true;
                 retain_start = i;
             } else if (kinds[i] == RespItemKind::Reasoning) {
@@ -841,9 +866,9 @@ FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
                 return res;
             }
         } else {
-            if (kinds[i] != RespItemKind::UserMsg) {
+            if (kinds[i] != RespItemKind::UserMsg && kinds[i] != RespItemKind::SystemMsg) {
                 res.status = FoldStatus::ParseError;
-                res.error = "openai responses non-user item after boundary user";
+                res.error = "openai responses unexpected item after boundary text";
                 return res;
             }
         }

@@ -611,6 +611,130 @@ void test_fold_cache_prefix_byte_identical() {
     CHECK_EQ(r150.folded_turns, 110);
 }
 
+// 这些用例拦截系统提示误判、文本遗漏和非法边界被放宽。
+xctf::JsonValue system_test_message(const std::string& role, const std::string& text, bool array_content = false) {
+    using namespace xctf;
+    JsonValue message = JsonValue::make_object();
+    message.set("role", JsonValue::make_string(role));
+    JsonValue content = JsonValue::make_string(text);
+    if (array_content) {
+        content = JsonValue::make_array();
+        JsonValue block = JsonValue::make_object();
+        block.set("type", JsonValue::make_string("text"));
+        block.set("text", JsonValue::make_string(text));
+        content.as_array().push_back(std::move(block));
+    }
+    message.set("content", std::move(content));
+    return message;
+}
+
+void test_claude_system_developer_fold_and_boundary() {
+    using namespace xctf;
+    PluginConfig cfg;
+    cfg.trigger_turns = 4;
+    cfg.keep_turns = 2;
+    for (bool before_user : {true, false}) {
+        for (bool array_content : {false, true}) {
+            JsonValue input;
+            CHECK(json_parse(make_claude_tool_req(4), input));
+            auto& messages = input.find("messages")->as_array();
+            messages.insert(messages.begin(), system_test_message("system", "CLAUDE_EARLY"));
+            messages.insert(messages.begin() + 1, system_test_message("developer", "CLAUDE_EARLY_DEV"));
+            const size_t boundary = before_user ? 6 : 7;
+            messages.insert(messages.begin() + boundary, system_test_message("system", "CLAUDE_SYS_A", array_content));
+            messages.insert(messages.begin() + boundary + 1, system_test_message("developer", "CLAUDE_DEV_B", array_content));
+            auto result = fold_request_body("claude", json_stringify(input), cfg);
+            CHECK(result.status == FoldStatus::Folded);
+            if (result.status != FoldStatus::Folded) continue;
+            CHECK_EQ(result.total_turns, 4);
+            CHECK_EQ(result.folded_turns, 2);
+            JsonValue output;
+            CHECK(json_parse(result.body, output));
+            const auto& retained = output.find("messages")->as_array();
+            CHECK_EQ(retained[0].find("role")->as_string(), std::string("user"));
+            CHECK_EQ(retained[1].find("role")->as_string(), std::string("assistant"));
+            std::string text;
+            for (const auto& block : retained[0].find("content")->as_array()) {
+                if (const auto* value = block.find("text")) text += value->as_string() + "\n";
+            }
+            const auto early = text.find(u8"[系统]\nCLAUDE_EARLY");
+            const auto sys = text.find(u8"[系统]\nCLAUDE_SYS_A");
+            const auto dev = text.find(u8"[系统]\nCLAUDE_DEV_B");
+            CHECK(early != std::string::npos && sys != std::string::npos && dev != std::string::npos);
+            const auto early_dev = text.find(u8"[系统]\nCLAUDE_EARLY_DEV");
+            CHECK(early < early_dev && early_dev < sys && sys < dev);
+            CHECK(text.find("res_1_0") != std::string::npos);
+        }
+    }
+    for (const auto& role : {"system", "developer"}) {
+        JsonValue input;
+        CHECK(json_parse(make_claude_tool_req(4), input));
+        auto& messages = input.find("messages")->as_array();
+        auto invalid = system_test_message(role, "must-not-relax");
+        invalid.set("name", JsonValue::make_string("unexpected-field"));
+        messages.insert(messages.begin() + 5, invalid);
+        CHECK(fold_request_body("claude", json_stringify(input), cfg).status == FoldStatus::ParseError);
+        messages[5] = system_test_message(role, "unknown-id-must-fail");
+        messages[4].find("content")->as_array()[0].set("tool_use_id", JsonValue::make_string("unknown"));
+        CHECK(fold_request_body("claude", json_stringify(input), cfg).status == FoldStatus::ParseError);
+        // 系统提示中的工具块不能借助文本渲染绕过边界校验。
+        for (const auto* block_json : {
+            R"({"type":"tool_result","tool_use_id":"unknown","content":"bad"})",
+            R"({"type":"tool_result","tool_use_id":"","content":"bad"})",
+            R"({"type":"tool_result","content":"bad"})",
+            R"({"type":"tool_result","tool_use_id":"toolu_1_0","content":"wrong-role"})",
+            R"({"type":"tool_use","id":"unexpected","name":"f","input":{}})",
+            R"({"type":"tool_call","id":"unexpected","name":"f"})"}) {
+            for (bool before_result : {true, false}) {
+                JsonValue request, block;
+                CHECK(json_parse(make_claude_tool_req(4), request));
+                CHECK(json_parse(block_json, block));
+                auto system = system_test_message(role, "");
+                JsonValue content = JsonValue::make_array();
+                content.as_array().push_back(std::move(block));
+                system.set("content", std::move(content));
+                auto& boundary = request.find("messages")->as_array();
+                boundary.insert(boundary.begin() + (before_result ? 4 : 5), std::move(system));
+                const auto result = fold_request_body("claude", json_stringify(request), cfg);
+                check(result.status == FoldStatus::ParseError, "system tool block rejected", __FILE__, __LINE__,
+                      std::string(role) + ": " + block_json);
+            }
+        }
+    }
+}
+
+void test_claude_boundary_system_110_turns_19_messages() {
+    using namespace xctf;
+    JsonValue input;
+    CHECK(json_parse(make_claude_chat_req(110), input));
+    auto& messages = input.find("messages")->as_array();
+    for (int i = 0; i < 19; ++i) {
+        const std::string marker = "SYS_BOUNDARY_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        messages.insert(messages.begin() + 110 + i, system_test_message(i % 2 ? "developer" : "system", marker, i % 2 == 0));
+    }
+    auto result = fold_request_body("claude", json_stringify(input), PluginConfig{});
+    CHECK(result.status == FoldStatus::Folded);
+    CHECK_EQ(result.total_turns, 110);
+    CHECK_EQ(result.folded_turns, 55);
+    if (result.status != FoldStatus::Folded) return;
+    JsonValue output;
+    CHECK(json_parse(result.body, output));
+    const auto& retained = output.find("messages")->as_array();
+    CHECK_EQ(retained[0].find("role")->as_string(), std::string("user"));
+    CHECK_EQ(retained[1].find("role")->as_string(), std::string("assistant"));
+    size_t previous = 0;
+    for (int i = 0; i < 19; ++i) {
+        const std::string marker = "SYS_BOUNDARY_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        const auto pos = result.body.find(marker);
+        CHECK(pos != std::string::npos);
+        CHECK(pos >= previous);
+        CHECK(result.body.find(marker, pos + marker.size()) == std::string::npos);
+        CHECK(json_stringify(retained[0]).find(marker) != std::string::npos);
+        previous = pos;
+    }
+    CHECK_EQ(retained[0].find("content")->as_array().size(), size_t(21));
+}
+
 void test_fold_tool_boundary_and_role_alternation() {
     using namespace xctf;
     PluginConfig cfg;
@@ -1469,6 +1593,122 @@ void test_fold_openai_responses_boundary_fidelity_and_fallback() {
     }
 }
 
+void test_chat_system_developer_boundary_tail() {
+    using namespace xctf;
+    PluginConfig cfg;
+    cfg.trigger_turns = 2;
+    cfg.keep_turns = 1;
+    for (bool before_user : {true, false}) {
+        JsonValue input;
+        CHECK(json_parse(make_openai_chat_tool_req(2), input));
+        auto& messages = input.find("messages")->as_array();
+        messages.insert(messages.begin() + 5, system_test_message("user", "boundary-user"));
+        const size_t pos = before_user ? 5 : 6;
+        messages.insert(messages.begin() + pos, system_test_message("system", "CHAT_SYS_A"));
+        messages.insert(messages.begin() + pos + 1, system_test_message("developer", "CHAT_DEV_B", true));
+        const auto result = fold_request_body("openai", json_stringify(input), cfg);
+        CHECK(result.status == FoldStatus::Folded);
+        if (result.status != FoldStatus::Folded) continue;
+        JsonValue output;
+        CHECK(json_parse(result.body, output));
+        const auto& retained = output.find("messages")->as_array();
+        CHECK_EQ(retained.size(), messages.size() - 2);
+        if (retained.size() != messages.size() - 2) continue;
+        CHECK_EQ(json_stringify(retained[0]), json_stringify(messages[0]));
+        CHECK_EQ(json_stringify(retained[1]), json_stringify(messages[1]));
+        for (size_t i = 5; i < messages.size(); ++i) CHECK_EQ(json_stringify(retained[i - 2]), json_stringify(messages[i]));
+    }
+    for (const auto& bad : {
+        R"({"role":"tool","tool_call_id":"unknown","content":"bad"})",
+        R"({"role":"tool","tool_call_id":"c1","content":"late-boundary"})",
+        R"({"role":"tool_call","content":"illegal-role"})"}) {
+        const std::string request = std::string(R"({"messages":[{"role":"user","content":"u"},{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}, {"role":"tool","tool_call_id":"c1","content":"ok"},{"role":"system","content":"boundary"},)") + bad + R"(,{"role":"assistant","content":"next"}]})";
+        CHECK(fold_request_body("openai", request, cfg).status == FoldStatus::ParseError);
+    }
+    CHECK(fold_request_body("openai", R"({"messages":[{"role":"user","content":"u"},{"role":"assistant","function_call":{"name":"legacy","arguments":"{}"}},{"role":"system","content":"not-a-result"},{"role":"assistant","content":"next"}]})", cfg).status == FoldStatus::ParseError);
+}
+
+void test_responses_system_developer_boundary_tail() {
+    using namespace xctf;
+    PluginConfig cfg;
+    cfg.trigger_turns = 2;
+    cfg.keep_turns = 1;
+    for (const auto format : {"openai-response", "codex"}) {
+        for (bool next_tool_call : {true, false}) {
+            for (bool before_user : {true, false}) {
+                JsonValue input;
+                const std::string request = std::string(R"({"input":[{"type":"function_call","call_id":"c1","name":"first","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"},{"type":"message","role":"user","content":"boundary"},)") +
+                    (next_tool_call ? R"({"type":"function_call","call_id":"c2","name":"next","arguments":"{}"},{"type":"function_call_output","call_id":"c2","output":"next-result"})" : R"({"type":"message","role":"assistant","content":"next"})") + "]}";
+                CHECK(json_parse(request, input));
+                auto& items = input.find("input")->as_array();
+                const size_t pos = before_user ? 2 : 3;
+                for (int i = 0; i < 2; ++i) {
+                    auto message = system_test_message(i ? "developer" : "system", i ? "RESP_DEV_B" : "RESP_SYS_A", i != 0);
+                    message.set("type", JsonValue::make_string("message"));
+                    items.insert(items.begin() + pos + i, std::move(message));
+                }
+                const auto result = fold_request_body(format, json_stringify(input), cfg);
+                CHECK(result.status == FoldStatus::Folded);
+                CHECK_EQ(result.total_turns, 2);
+                if (result.status != FoldStatus::Folded) continue;
+                JsonValue output;
+                CHECK(json_parse(result.body, output));
+                const auto& retained = output.find("input")->as_array();
+                CHECK_EQ(retained.size(), items.size() - 1);
+                if (retained.size() != items.size() - 1) continue;
+                for (size_t i = 2; i < items.size(); ++i) CHECK_EQ(json_stringify(retained[i - 1]), json_stringify(items[i]));
+            }
+        }
+        for (const auto& bad : {
+            R"({"type":"function_call_output","call_id":"unknown","output":"bad"})",
+            R"({"type":"function_call_output","call_id":"c1","output":"out-of-order"})",
+            R"({"type":"unsupported_item","content":"bad"})"}) {
+            const std::string request = std::string(R"({"input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"},{"type":"message","role":"system","content":"boundary"},)") + bad + R"(,{"type":"message","role":"assistant","content":"next"}]})";
+            CHECK(fold_request_body(format, request, cfg).status == FoldStatus::ParseError);
+        }
+    }
+}
+
+void check_preserved_system_boundary_110(std::string_view format, bool responses) {
+    using namespace xctf;
+    JsonValue input;
+    CHECK(json_parse(responses ? make_openai_responses_tool_req(110) : make_openai_chat_tool_req(110), input));
+    const char* field = responses ? "input" : "messages";
+    auto& items = input.find(field)->as_array();
+    const size_t boundary = responses ? 167 : 113;
+    for (int i = 0; i < 19; ++i) {
+        const std::string marker = "SYS_BOUNDARY_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        auto message = system_test_message(i % 2 ? "developer" : "system", marker, i % 2 != 0);
+        if (responses) message.set("type", JsonValue::make_string("message"));
+        items.insert(items.begin() + boundary + i, std::move(message));
+    }
+    const auto result = fold_request_body(format, json_stringify(input), PluginConfig{});
+    CHECK(result.status == FoldStatus::Folded);
+    CHECK_EQ(result.total_turns, 110);
+    CHECK_EQ(result.folded_turns, 55);
+    if (result.status != FoldStatus::Folded) return;
+    JsonValue output;
+    CHECK(json_parse(result.body, output));
+    const auto& retained = output.find(field)->as_array();
+    const size_t first = responses ? 2 : 3;
+    for (size_t i = 0; i < 19; ++i) {
+        const std::string marker = "SYS_BOUNDARY_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        const auto at = result.body.find(marker);
+        CHECK(at != std::string::npos);
+        CHECK(result.body.find(marker, at + marker.size()) == std::string::npos);
+        CHECK_EQ(json_stringify(retained[first + i]), json_stringify(items[boundary + i]));
+    }
+}
+
+void test_chat_boundary_system_110_turns_19_messages() {
+    check_preserved_system_boundary_110("openai", false);
+}
+
+void test_responses_boundary_system_110_turns_19_messages() {
+    check_preserved_system_boundary_110("openai-response", true);
+    check_preserved_system_boundary_110("codex", true);
+}
+
 std::string make_intercept_req_json(std::string_view fmt, std::string_view auth_idx,
                                     std::string_view raw_body, bool raw_b64_override = false,
                                     std::string_view auth_id = "") {
@@ -1526,7 +1766,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && !meta->find("Name")->as_string().empty());
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.2"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.3"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 8);
@@ -2044,9 +2284,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.2.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.3.dll";
     }
-    return "build\\xingchi-turn-fold-v0.2.2.dll";
+    return "build\\xingchi-turn-fold-v0.2.3.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2083,7 +2323,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.2"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.3"));
 
     // intercept_before
     r = call_dll(plugin_api, "request.intercept_before", R"({"RequestID":"1"})", rc);
@@ -3248,7 +3488,26 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc > 1) {
+        CHECK(argc >= 3 && std::strcmp(argv[1], "--case") == 0);
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "test_claude_system_developer_fold_and_boundary") == 0) test_claude_system_developer_fold_and_boundary();
+            else if (std::strcmp(argv[i], "test_claude_boundary_system_110_turns_19_messages") == 0) test_claude_boundary_system_110_turns_19_messages();
+            else if (std::strcmp(argv[i], "test_chat_system_developer_boundary_tail") == 0) test_chat_system_developer_boundary_tail();
+            else if (std::strcmp(argv[i], "test_chat_boundary_system_110_turns_19_messages") == 0) test_chat_boundary_system_110_turns_19_messages();
+            else if (std::strcmp(argv[i], "test_responses_system_developer_boundary_tail") == 0) test_responses_system_developer_boundary_tail();
+            else if (std::strcmp(argv[i], "test_responses_boundary_system_110_turns_19_messages") == 0) test_responses_boundary_system_110_turns_19_messages();
+            else if (std::strcmp(argv[i], "test_rpc_register_and_reconfigure") == 0) test_rpc_register_and_reconfigure();
+            else CHECK(false);
+        }
+    } else {
+    test_claude_system_developer_fold_and_boundary();
+    test_claude_boundary_system_110_turns_19_messages();
+    test_chat_system_developer_boundary_tail();
+    test_chat_boundary_system_110_turns_19_messages();
+    test_responses_system_developer_boundary_tail();
+    test_responses_boundary_system_110_turns_19_messages();
     test_sha256_vectors_and_secure_zero();
     test_base64_roundtrip_and_invalid();
     test_json_order_and_number_preservation();
@@ -3277,6 +3536,7 @@ int main() {
     test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel();
     test_dll_c_abi_end_to_end();
     test_dll_concurrent_reconfigure_and_shutdown();
+    }
 
     if (g_failures > 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s) failed.\n";
