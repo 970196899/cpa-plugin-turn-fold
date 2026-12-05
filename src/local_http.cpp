@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #define NOMINMAX
@@ -284,11 +285,19 @@ int winhttp_active_handle_count() noexcept {
     return g_active_winhttp_handles.load(std::memory_order_relaxed);
 }
 
-LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
-                                             std::string_view bearer_token,
-                                             std::shared_ptr<HttpCancelState> cancel,
-                                             WinHttpInitFault fault) {
+LocalHttpResult winhttp_local_request_with_fault(const HttpRequest& request,
+                                                std::shared_ptr<HttpCancelState> cancel,
+                                                WinHttpInitFault fault) {
     LocalHttpResult res;
+    const std::string_view url = request.url;
+    const std::string_view bearer_token = request.bearer_token;
+    if ((request.method != "GET" && request.method != "PATCH" && request.method != "PUT") ||
+        request.body.size() > (std::numeric_limits<DWORD>::max)() ||
+        bearer_token.find_first_of("\r\n") != std::string_view::npos ||
+        request.if_match.find_first_of("\r\n") != std::string::npos) {
+        res.error_code = "invalid_request";
+        return res;
+    }
     if (cancel) {
         if (!cancel->valid()) {
             res.error_code = "cancel_event_invalid";
@@ -378,7 +387,8 @@ LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
     if (uc.nScheme == INTERNET_SCHEME_HTTPS) {
         req_flags |= WINHTTP_FLAG_SECURE;
     }
-    guard.hRequest = WinHttpOpenRequest(guard.hConnect, L"GET", path.c_str(), nullptr,
+    const std::wstring method = utf8_to_wide(request.method);
+    guard.hRequest = WinHttpOpenRequest(guard.hConnect, method.c_str(), path.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags);
     if (!guard.hRequest) {
         res.error_code = "winhttp_open_request_failed";
@@ -425,6 +435,14 @@ LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
         auth_header.append(wtok);
         auth_header.append(kSuffix);
     }
+    if (request.method != "GET") {
+        auth_header.append(L"Content-Type: application/json\r\n");
+    }
+    if (!request.if_match.empty()) {
+        auth_header.append(L"If-Match: ");
+        auth_header.append(utf8_to_wide(request.if_match));
+        auth_header.append(L"\r\n");
+    }
 
     // Step 1: SendRequest
     ResetEvent(guard.ctx->step_event);
@@ -433,7 +451,8 @@ LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
             guard.hRequest,
             auth_header.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : auth_header.c_str(),
             auth_header.empty() ? 0 : static_cast<DWORD>(auth_header.size()),
-            WINHTTP_NO_REQUEST_DATA, 0, 0, ctx_ptr))) {
+            request.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(request.body.data()),
+            static_cast<DWORD>(request.body.size()), static_cast<DWORD>(request.body.size()), ctx_ptr))) {
         res.error_code = "winhttp_send_failed";
         return res;
     }
@@ -476,6 +495,28 @@ LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
         return res;
     }
     res.status_code = static_cast<int>(status_code);
+    const auto read_header = [&](const wchar_t* name) -> std::string {
+        DWORD bytes = 0;
+        if (!WinHttpQueryHeaders(guard.hRequest, WINHTTP_QUERY_CUSTOM, name,
+                                 nullptr, &bytes, WINHTTP_NO_HEADER_INDEX)) {
+            if (GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND) return {};
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
+        }
+        std::wstring value(bytes / sizeof(wchar_t) + 1, L'\0');
+        ScopedWStringZero value_guard(value);
+        if (!WinHttpQueryHeaders(guard.hRequest, WINHTTP_QUERY_CUSTOM, name,
+                                 value.data(), &bytes, WINHTTP_NO_HEADER_INDEX)) return {};
+        const int count = static_cast<int>(bytes / sizeof(wchar_t));
+        if (count == 0) return {};
+        const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), count,
+                                            nullptr, 0, nullptr, nullptr);
+        if (size <= 0) return {};
+        std::string out(static_cast<size_t>(size), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, value.data(), count, out.data(), size, nullptr, nullptr);
+        return out;
+    };
+    res.etag = read_header(L"ETag");
+    res.server_id = read_header(L"X-Cpa-Server-Id");
 
     // Step 4: Loop QueryDataAvailable -> ReadData using guard.read_chunk (owned by AsyncWinHttpGuard
     // so it always outlives hRequest & HANDLE_CLOSING) and zero-on-grow SecureByteBuffer.
@@ -539,6 +580,22 @@ LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
     res.ok = true;
     res.body = body_buf.extract_string_and_zero();
     return res;
+}
+
+LocalHttpResult winhttp_local_request(const HttpRequest& request,
+                                     std::shared_ptr<HttpCancelState> cancel) {
+    return winhttp_local_request_with_fault(request, std::move(cancel), WinHttpInitFault::None);
+}
+
+LocalHttpResult winhttp_local_get_with_fault(std::string_view url,
+                                             std::string_view bearer_token,
+                                             std::shared_ptr<HttpCancelState> cancel,
+                                             WinHttpInitFault fault) {
+    HttpRequest request;
+    request.url.assign(url);
+    request.bearer_token.assign(bearer_token);
+    ScopedStringZero key_guard(request.bearer_token);
+    return winhttp_local_request_with_fault(request, std::move(cancel), fault);
 }
 
 LocalHttpResult winhttp_local_get(std::string_view url,

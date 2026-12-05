@@ -1,0 +1,830 @@
+#include "management.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <random>
+#include <unordered_set>
+
+#include "sha256.hpp"
+
+namespace xctf {
+namespace {
+
+JsonValue string_array(const std::vector<std::string>& values) {
+    JsonValue array = JsonValue::make_array();
+    for (const auto& value : values) array.as_array().push_back(JsonValue::make_string(value));
+    return array;
+}
+
+bool starts_with(std::string_view text, std::string_view prefix) {
+    return !prefix.empty() && text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+struct ModelSuffix {
+    std::string model;
+    std::string raw;
+    bool present = false;
+};
+
+ModelSuffix suffix(std::string_view text) {
+    const auto open = text.rfind('(');
+    if (open == std::string_view::npos || text.empty() || text.back() != ')') return {std::string(text), {}, false};
+    return {std::string(text.substr(0, open)), std::string(text.substr(open + 1, text.size() - open - 2)), true};
+}
+
+std::string preserve_suffix(std::string name, const ModelSuffix& requested) {
+    if (!suffix(name).present && requested.present && !requested.raw.empty()) name += "(" + requested.raw + ")";
+    return name;
+}
+
+bool same_model(std::string_view first, std::string_view second) {
+    return go_to_lower_utf8(first) == go_to_lower_utf8(second);
+}
+
+} // namespace
+
+std::string configuration_fingerprint(const JsonValue& value) {
+    JsonValue canonical = value;
+    ScopedJsonZero guard(canonical);
+    std::vector<JsonValue*> pending{&canonical};
+    while (!pending.empty()) {
+        auto* item = pending.back();
+        pending.pop_back();
+        if (item->is_object()) {
+            auto& fields = item->as_object();
+            std::sort(fields.begin(), fields.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (auto& field : fields) pending.push_back(&field.second);
+        } else if (item->is_array()) {
+            for (auto& child : item->as_array()) pending.push_back(&child);
+        }
+    }
+    std::string serialized = json_stringify(canonical);
+    ScopedStringZero text_guard(serialized);
+    return sha256_hex(serialized);
+}
+
+std::string plugin_node_fingerprint(const JsonValue& value) {
+    if (!value.is_object()) return {};
+    JsonValue normalized = value;
+    ScopedJsonZero guard(normalized);
+    if (!normalized.find("enabled")) normalized.set("enabled", JsonValue::make_bool(false));
+    if (!normalized.find("priority")) normalized.set("priority", JsonValue::make_int(0));
+    return configuration_fingerprint(normalized);
+}
+
+bool runtime_catalog_matches(const ProviderCatalog& catalog, const JsonValue& response) {
+    const auto* ok = response.find("ok");
+    const auto* result = response.find("result");
+    const auto* rows = result ? result->find("credentials") : nullptr;
+    if (!ok || !ok->is_bool() || !ok->as_bool() || !rows || !rows->is_array()) return false;
+    std::unordered_map<std::string, const JsonValue*> by_id;
+    for (const auto& row : rows->as_array()) {
+        const auto* id = row.find("id");
+        if (!id || !id->is_string() || !by_id.emplace(id->as_string(), &row).second) return false;
+    }
+    for (const auto& provider : catalog.providers) {
+        if (provider.ambiguous) continue;
+        for (const auto& key : provider.credentials) {
+            const auto found = by_id.find(key.auth_id);
+            if (found == by_id.end()) return false;
+            const auto* models = found->second->find("models");
+            if (!models || !models->is_array()) return false;
+            std::unordered_set<std::string> registered;
+            for (const auto& model : models->as_array()) {
+                if (!model.is_string()) return false;
+                registered.insert(model.as_string());
+            }
+            for (const auto& model : key.routing_models) {
+                if (model_is_excluded(key, model)) continue;
+                const auto& exposed = model.alias.empty() ? model.name : model.alias;
+                if (!registered.count(exposed) &&
+                    (key.prefix.empty() || !registered.count(key.prefix + "/" + exposed))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const PluginConfig& config,
+                                                                          const ProviderCatalog& catalog) {
+    auto snapshot = std::make_shared<RuntimeMatchSnapshot>();
+    snapshot->request = config.request_snapshot();
+    snapshot->request.target_auth_ids.clear();
+    snapshot->ready = config.valid && config.rules_migrated;
+    if (!snapshot->ready) return snapshot;
+    for (const auto& rule : config.rules) {
+        if (!rule.enabled || rule.pending_provider || rule.models.empty()) continue;
+        const auto provider_it = catalog.by_key.find(rule.provider_key);
+        if (provider_it == catalog.by_key.end()) continue;
+        const auto& provider = catalog.providers[provider_it->second];
+        if (provider.ambiguous) continue;
+        const std::unordered_set<std::string> selected(rule.models.begin(), rule.models.end());
+        for (const auto& key : provider.credentials) {
+            const auto owners = catalog.by_auth_id.find(key.auth_id);
+            if (owners == catalog.by_auth_id.end() || owners->second.size() != 1) continue;
+            auto& match = snapshot->credentials[key.auth_id];
+            match.credential = key; // 保留完整目录，不能只用勾选项反推别名。
+            for (const auto& model : key.routing_models) {
+                if (selected.count(model.name) && !model_is_excluded(key, model)) match.selected_models.insert(model.name);
+            }
+        }
+    }
+    return snapshot;
+}
+
+std::string new_rule_id() {
+    std::random_device random;
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string id = "r-";
+    for (int i = 0; i < 4; ++i) {
+        const auto value = random();
+        for (int shift = 28; shift >= 0; shift -= 4) id.push_back(hex[(value >> shift) & 15]);
+    }
+    return id;
+}
+
+PluginConfig migrate_legacy_config(const PluginConfig& legacy, const ProviderCatalog& catalog) {
+    PluginConfig migrated = legacy;
+    if (!legacy.valid || legacy.rules_migrated) return migrated;
+    migrated.config_version = 2;
+    migrated.rules_migrated = true;
+    migrated.rules.clear();
+    std::unordered_set<std::string> manual(legacy.target_auth_ids.begin(), legacy.target_auth_ids.end());
+    std::unordered_set<std::string> consumed;
+    for (const auto& provider : catalog.providers) {
+        bool chosen = starts_with(provider.provider_name, go_trim_space(legacy.target_name_prefix));
+        for (const auto& credential : provider.credentials) {
+            if (manual.count(credential.auth_id)) chosen = true;
+        }
+        if (!chosen) continue;
+        FoldRule rule;
+        rule.id = new_rule_id();
+        rule.provider_type = provider.provider_type;
+        rule.provider_name = provider.provider_name;
+        rule.base_url = provider.base_url;
+        if (provider.ambiguous) {
+            rule.pending_provider = true;
+            for (const auto& credential : provider.credentials) {
+                rule.legacy_auth_ids.push_back(credential.auth_id);
+                consumed.insert(credential.auth_id);
+            }
+        } else {
+            rule.provider_key = provider.provider_key;
+            for (const auto& model : provider.models) rule.models.push_back(model.name);
+            rule.enabled = !rule.models.empty();
+            for (const auto& credential : provider.credentials) consumed.insert(credential.auth_id);
+        }
+        migrated.rules.push_back(std::move(rule));
+    }
+    for (const auto& auth : legacy.target_auth_ids) {
+        if (auth.empty() || !consumed.insert(auth).second) continue;
+        FoldRule rule;
+        rule.id = new_rule_id();
+        rule.pending_provider = true;
+        rule.legacy_auth_ids.push_back(auth);
+        migrated.rules.push_back(std::move(rule));
+    }
+    return migrated;
+}
+
+JsonValue plugin_config_write_fields(const PluginConfig& config, std::string_view commit_id) {
+    JsonValue result = JsonValue::make_object();
+    result.set("config_version", JsonValue::make_int(config.config_version));
+    result.set("rules_migrated", JsonValue::make_bool(config.rules_migrated));
+    result.set("trigger_turns", JsonValue::make_int(config.trigger_turns));
+    result.set("keep_turns", JsonValue::make_int(config.keep_turns));
+    result.set("last_commit_id", JsonValue::make_string(std::string(commit_id)));
+    JsonValue rules = JsonValue::make_array();
+    for (const auto& rule : config.rules) {
+        JsonValue value = JsonValue::make_object();
+        value.set("id", JsonValue::make_string(rule.id));
+        value.set("provider_key", JsonValue::make_string(rule.provider_key));
+        value.set("provider_type", JsonValue::make_string(rule.provider_type));
+        value.set("provider_name", JsonValue::make_string(rule.provider_name));
+        value.set("base_url", JsonValue::make_string(rule.base_url));
+        value.set("models", string_array(rule.models));
+        value.set("enabled", JsonValue::make_bool(rule.enabled));
+        value.set("pending_provider", JsonValue::make_bool(rule.pending_provider));
+        value.set("legacy_auth_ids", string_array(rule.legacy_auth_ids));
+        rules.as_array().push_back(std::move(value));
+    }
+    result.set("rules", std::move(rules));
+    return result;
+}
+
+bool resolve_selected_model(const ProviderCredential& credential, std::string_view routed_model,
+                            std::string_view actual_model, std::string& configured_name) {
+    configured_name.clear();
+    std::string requested = go_trim_space(routed_model);
+    const auto actual = go_trim_space(actual_model);
+    if (requested.empty() || actual.empty() || credential.routing_models.empty()) return false;
+    const auto prefix = credential.prefix + "/";
+    if (!credential.prefix.empty() && starts_with(requested, prefix)) requested.erase(0, prefix.size());
+    const auto requested_suffix = suffix(requested);
+    std::vector<std::string> candidates{requested};
+    if (!requested_suffix.model.empty() && requested_suffix.model != requested) candidates.push_back(requested_suffix.model);
+    const bool pooled = starts_with(credential.auth_id, "openai-compatibility:");
+    if (!pooled) {
+        // 对应宿主 compileAPIKeyModelAliasForModels：精确键和基础键按首次出现登记。
+        std::unordered_map<std::string, std::string> table;
+        for (const auto& model : credential.routing_models) {
+            if (model.alias.empty() || model.name.empty()) continue;
+            for (const auto& key : {model.alias, suffix(model.alias).model, model.name, suffix(model.name).model}) {
+                if (!key.empty()) table.emplace(go_to_lower_utf8(go_trim_space(key)), model.name);
+            }
+        }
+        for (const auto& candidate : candidates) {
+            const auto found = table.find(go_to_lower_utf8(candidate));
+            if (found == table.end()) continue;
+            if (!same_model(preserve_suffix(found->second, requested_suffix), actual)) return false;
+            // 执行字符串合并后的不同配置身份，仍按方案 A 透传。
+            for (const auto& other : credential.routing_models) {
+                if (other.name != found->second && same_model(other.alias, candidate) &&
+                    same_model(preserve_suffix(other.name, requested_suffix), actual)) return false;
+            }
+            configured_name = found->second;
+            return true;
+        }
+    }
+    for (const auto& candidate : candidates) {
+        bool matched_alias = false;
+        std::string first_execution;
+        std::unordered_set<std::string> interpretations;
+        for (const auto& model : credential.routing_models) {
+            if (model.alias.empty() || !same_model(model.alias, candidate)) continue;
+            const auto execution = preserve_suffix(go_trim_space(model.name), requested_suffix);
+            if (!matched_alias) first_execution = execution;
+            matched_alias = true;
+            if (same_model(execution, actual)) interpretations.insert(model.name);
+        }
+        if (matched_alias) {
+            // 标量家族不轮转到第二项，但仍拒绝相同执行字符串的原模型歧义。
+            if ((!pooled && !same_model(first_execution, actual)) || interpretations.size() != 1) return false;
+            configured_name = *interpretations.begin();
+            return true;
+        }
+    }
+    for (const auto& candidate : candidates) {
+        std::unordered_set<std::string> interpretations;
+        for (const auto& model : credential.routing_models) {
+            if (!same_model(model.name, candidate)) continue;
+            if (same_model(preserve_suffix(go_trim_space(model.name), requested_suffix), actual)) interpretations.insert(model.name);
+        }
+        if (!interpretations.empty()) {
+            if (interpretations.size() != 1) return false;
+            configured_name = *interpretations.begin();
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+
+std::string normalized_uuid(std::string_view raw) {
+    std::string value = go_to_lower_utf8(go_trim_space(raw));
+    if (value.size() != 36) return {};
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (value[i] != '-') return {}; }
+        else if (!((value[i] >= '0' && value[i] <= '9') || (value[i] >= 'a' && value[i] <= 'f'))) return {};
+    }
+    return value;
+}
+
+bool valid_management_origin(std::string_view url) {
+    const auto scheme = url.find("://");
+    if (scheme == std::string_view::npos) return false;
+    const bool tls = url.substr(0, scheme) == "https";
+    if (!tls && url.substr(0, scheme) != "http") return false;
+    const auto authority = url.substr(scheme + 3);
+    if (authority.empty() || authority.find_first_of("/\\?#@\r\n\t ") != std::string_view::npos ||
+        authority.find('\0') != std::string_view::npos) return false;
+    std::string_view host = authority, port;
+    if (authority.front() == '[') {
+        const auto end = authority.find(']');
+        if (end == std::string_view::npos) return false;
+        host = authority.substr(0, end + 1);
+        if (end + 1 < authority.size()) {
+            if (authority[end + 1] != ':') return false;
+            port = authority.substr(end + 2);
+            if (port.empty()) return false;
+        }
+    } else if (const auto colon = authority.find(':'); colon != std::string_view::npos) {
+        host = authority.substr(0, colon);
+        port = authority.substr(colon + 1);
+        if (port.empty()) return false;
+    }
+    if (host.empty() || (!tls && host != "127.0.0.1" && host != "[::1]")) return false;
+    if (!port.empty()) {
+        unsigned number = 0;
+        const auto converted = std::from_chars(port.data(), port.data() + port.size(), number);
+        if (converted.ec != std::errc() || converted.ptr != port.data() + port.size() || !number || number > 65535) return false;
+    }
+    return true;
+}
+
+std::string providers_fingerprint(const JsonValue& root) {
+    // 原始供应商配置（含模型顺序、每 key 覆盖）及其他路由插件的配置均参与摘要。
+    // 剔除本插件节点及已知的 v8 格式标记；供应商和路由内容仍完整参与比较。
+    JsonValue rest = JsonValue::make_object();
+    ScopedJsonZero guard(rest);
+    for (const auto& field : root.as_object()) {
+        int64_t format_version = 0;
+        if (field.first == "config-version" && field.second.as_int64(format_version) && format_version == 8) continue;
+        if (field.first == "plugins" && field.second.is_object()) {
+            JsonValue plugins = JsonValue::make_object();
+            ScopedJsonZero plugins_guard(plugins);
+            for (const auto& p : field.second.as_object()) {
+                if (p.first != "configs" || !p.second.is_object()) plugins.set(p.first, p.second);
+                else {
+                    JsonValue configs = JsonValue::make_object();
+                    ScopedJsonZero configs_guard(configs);
+                    for (const auto& c : p.second.as_object()) if (c.first != "xingchi-turn-fold") configs.set(c.first, c.second);
+                    plugins.set(p.first, std::move(configs));
+                }
+            }
+            rest.set(field.first, std::move(plugins));
+        } else rest.set(field.first, field.second);
+    }
+    return configuration_fingerprint(rest);
+}
+
+} // namespace
+
+std::string non_plugin_config_fingerprint(const JsonValue& root) { return providers_fingerprint(root); }
+
+std::string plugin_settings_fingerprint(const JsonValue& node) {
+    JsonValue settings = JsonValue::make_object();
+    ScopedJsonZero guard(settings);
+    for (const auto& field : node.as_object()) {
+        if (field.first != "management_url" && field.first != "management_key" && field.first != "management_server_id")
+            settings.set(field.first, field.second);
+    }
+    return plugin_node_fingerprint(settings);
+}
+
+bool provider_model_available(const ProviderEntry& provider, std::string_view model) {
+    if (provider.ambiguous) return false;
+    for (const auto& key : provider.credentials) for (const auto& candidate : key.routing_models) {
+        if (candidate.name == model && !model_is_excluded(key, candidate)) return true;
+    }
+    return false;
+}
+
+std::string public_provider_key(std::string_view key) {
+    return key.empty() ? std::string() : "p-" + sha256_hex(key);
+}
+
+std::string display_base_url(std::string_view url) {
+    const auto scheme = url.find("://");
+    if (scheme == std::string_view::npos) return {};
+    const auto end = url.find_first_of("?#", scheme + 3);
+    std::string display(url.substr(0, end));
+    const auto authority_end = display.find('/', scheme + 3);
+    const auto at = display.rfind('@', authority_end == std::string::npos ? display.size() : authority_end);
+    if (at != std::string::npos && at >= scheme + 3) display.erase(scheme + 3, at - scheme - 2);
+    return display;
+}
+
+JsonValue management_registration() {
+    JsonValue result = JsonValue::make_object();
+    JsonValue routes = JsonValue::make_array();
+    for (const auto& route : {std::pair<const char*, const char*>{"GET", "/state"},
+            {"POST", "/refresh"}, {"POST", "/rules"}, {"PUT", "/rules"},
+            {"DELETE", "/rules"}, {"PUT", "/params"}}) {
+        JsonValue row = JsonValue::make_object();
+        row.set("Method", JsonValue::make_string(route.first));
+        row.set("Path", JsonValue::make_string(std::string("/plugins/xingchi-turn-fold") + route.second));
+        routes.as_array().push_back(std::move(row));
+    }
+    JsonValue resources = JsonValue::make_array();
+    JsonValue resource = JsonValue::make_object();
+    resource.set("Path", JsonValue::make_string("/open"));
+    resource.set("Menu", JsonValue::make_string(u8"历史折叠"));
+    resource.set("Description", JsonValue::make_string(u8"按供应商和指定模型配置对话历史折叠"));
+    resources.as_array().push_back(std::move(resource));
+    result.set("Routes", std::move(routes));
+    result.set("Resources", std::move(resources));
+    return result;
+}
+
+JsonValue management_state(const PluginConfig& config, const ProviderCatalog& catalog,
+                           std::string_view revision, std::string_view directory_status, const SaveResult& saved) {
+    JsonValue result = JsonValue::make_object();
+    result.set("revision", JsonValue::make_string(std::string(revision)));
+    result.set("migrated", JsonValue::make_bool(config.rules_migrated));
+    result.set("directory_status", JsonValue::make_string(std::string(directory_status)));
+    JsonValue params = JsonValue::make_object();
+    params.set("trigger_turns", JsonValue::make_int(config.trigger_turns));
+    params.set("keep_turns", JsonValue::make_int(config.keep_turns));
+    result.set("params", std::move(params));
+    const char* outcome = "not_written";
+    switch (saved.outcome) {
+        case SaveOutcome::Conflict: outcome = "conflict"; break;
+        case SaveOutcome::WrittenPending: outcome = "written_pending"; break;
+        case SaveOutcome::Unknown: outcome = "unknown"; break;
+        case SaveOutcome::Applied: outcome = "applied"; break;
+        default: break;
+    }
+    JsonValue save = JsonValue::make_object();
+    save.set("status", JsonValue::make_string(outcome));
+    save.set("message", JsonValue::make_string(saved.message));
+    result.set("save", std::move(save));
+    JsonValue providers = JsonValue::make_array();
+    for (const auto& provider : catalog.providers) {
+        JsonValue row = JsonValue::make_object();
+        row.set("provider_key", JsonValue::make_string(public_provider_key(provider.provider_key)));
+        row.set("provider_type", JsonValue::make_string(provider.provider_type));
+        row.set("provider_name", JsonValue::make_string(provider.provider_name));
+        row.set("display_name", JsonValue::make_string(provider.provider_name.empty() ? provider.provider_type : provider.provider_name));
+        row.set("base_url", JsonValue::make_string(display_base_url(provider.base_url)));
+        row.set("prefix", JsonValue::make_string(provider.prefix));
+        row.set("ambiguous", JsonValue::make_bool(provider.ambiguous));
+        row.set("key_count", JsonValue::make_uint(provider.credentials.size()));
+        JsonValue models = JsonValue::make_array();
+        for (const auto& model : provider.models) {
+            JsonValue item = JsonValue::make_object();
+            item.set("name", JsonValue::make_string(model.name));
+            item.set("aliases", string_array(model.aliases));
+            item.set("available", JsonValue::make_bool(provider_model_available(provider, model.name)));
+            models.as_array().push_back(std::move(item));
+        }
+        row.set("models", std::move(models));
+        providers.as_array().push_back(std::move(row));
+    }
+    result.set("providers", std::move(providers));
+    JsonValue rules = JsonValue::make_array();
+    for (const auto& rule : config.rules) {
+        JsonValue row = JsonValue::make_object();
+        row.set("id", JsonValue::make_string(rule.id));
+        row.set("provider_key", JsonValue::make_string(public_provider_key(rule.provider_key)));
+        row.set("provider_type", JsonValue::make_string(rule.provider_type));
+        row.set("provider_name", JsonValue::make_string(rule.provider_name));
+        row.set("base_url", JsonValue::make_string(display_base_url(rule.base_url)));
+        row.set("models", string_array(rule.models));
+        row.set("enabled", JsonValue::make_bool(rule.enabled));
+        row.set("pending_provider", JsonValue::make_bool(rule.pending_provider));
+        row.set("legacy_auth_ids", string_array(rule.legacy_auth_ids));
+        const auto found = catalog.by_key.find(rule.provider_key);
+        const ProviderEntry* provider = found == catalog.by_key.end() ? nullptr : &catalog.providers[found->second];
+        JsonValue invalid = JsonValue::make_array();
+        size_t valid_models = 0;
+        for (const auto& model : rule.models) {
+            if (provider && provider_model_available(*provider, model)) ++valid_models;
+            else invalid.as_array().push_back(JsonValue::make_string(model));
+        }
+        const char* status = "active";
+        if (rule.pending_provider) status = "pending_provider";
+        else if (!provider || provider->ambiguous) status = "invalid_provider";
+        else if (rule.models.empty()) status = "pending_models";
+        else if (!valid_models) status = "invalid_models";
+        else if (!rule.enabled) status = "disabled";
+        row.set("status", JsonValue::make_string(status));
+        const char* runtime = directory_status == "ready" ? status : "paused";
+        row.set("runtime_status", JsonValue::make_string(runtime));
+        row.set("effective_model_count", JsonValue::make_uint(rule.enabled && directory_status == "ready" ? valid_models : 0));
+        row.set("invalid_models", std::move(invalid));
+        rules.as_array().push_back(std::move(row));
+    }
+    result.set("rules", std::move(rules));
+    return result;
+}
+
+HostConfigClient::HostConfigClient(LocalHttpRequestFn transfer)
+    : transfer_(transfer ? std::move(transfer) : LocalHttpRequestFn(winhttp_local_request)),
+      recovery_cancel_(std::make_shared<HttpCancelState>()) {}
+
+HostConfigClient::~HostConfigClient() { secure_zero(key_.data(), key_.size()); }
+
+void HostConfigClient::set_invalidated(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(mu_);
+    invalidated_ = std::move(callback);
+}
+
+void HostConfigClient::inherit_identity_lock(std::string digest, std::function<bool(std::string_view)> save,
+                                             std::function<std::string()> read) {
+    std::lock_guard<std::mutex> lock(mu_);
+    inherited_identity_lock_ = std::move(digest);
+    save_identity_lock_ = std::move(save);
+    read_identity_lock_ = std::move(read);
+}
+
+bool HostConfigClient::persist_identity_lock_locked(std::string_view digest) {
+    if (!save_identity_lock_) return true;
+    try { return save_identity_lock_(digest); } catch (...) { return false; }
+}
+
+void HostConfigClient::halt(bool final_stop) {
+    std::shared_ptr<HttpCancelState> active, recovery;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stopping_ = true;
+        final_stop_ = final_stop_ || final_stop;
+        drained_ = false;
+        active = active_transfer_cancel_;
+        recovery = recovery_cancel_;
+    }
+    if (active) active->cancel();
+    recovery->cancel();
+}
+
+void HostConfigClient::stop() { halt(true); }
+
+void HostConfigClient::drain() {
+    halt(false);
+    // read/persist 全程持有此锁；等待响应分类及进程锁写入完成后再交给新 DLL。
+    std::lock_guard<std::mutex> operation(io_mu_);
+    std::lock_guard<std::mutex> lock(mu_);
+    drained_ = true;
+}
+
+void HostConfigClient::resume() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!stopping_ || final_stop_ || !drained_) return;
+    recovery_cancel_ = std::make_shared<HttpCancelState>();
+    active_transfer_cancel_.reset();
+    trusted_ = false;
+    stopping_ = false;
+    drained_ = false;
+}
+
+void HostConfigClient::configure(const PluginConfig& config) {
+    const auto id = normalized_uuid(config.management_server_id);
+    std::string url = go_trim_space(config.management_url);
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    const bool valid = config.management_url_valid && valid_management_origin(url) && !id.empty() &&
+                       !config.management_key.empty() && config.management_key.find_first_of("\r\n") == std::string::npos;
+    JsonValue identity = JsonValue::make_array();
+    ScopedJsonZero identity_guard(identity);
+    identity.as_array().push_back(JsonValue::make_string(url));
+    identity.as_array().push_back(JsonValue::make_string(config.management_key));
+    identity.as_array().push_back(JsonValue::make_string(id));
+    const auto digest = configuration_fingerprint(identity);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (read_identity_lock_) {
+        try { inherited_identity_lock_ = read_identity_lock_(); }
+        catch (...) { inherited_identity_lock_ = "invalid"; }
+    }
+    if (configured_ && url_ == url && key_ == config.management_key && server_id_ == id && valid_ == valid) return;
+    const bool inherited_lock = !inherited_identity_lock_.empty() &&
+        (inherited_identity_lock_.size() != 64 || inherited_identity_lock_ == digest);
+    const bool clear_record = (configured_ && connection_digest_ != digest) ||
+        (!configured_ && !inherited_identity_lock_.empty() && !inherited_lock);
+    bool record_ok = true;
+    if (clear_record) record_ok = persist_identity_lock_locked({});
+    secure_zero(key_.data(), key_.size());
+    url_ = std::move(url);
+    key_ = config.management_key;
+    server_id_ = id;
+    configured_ = true;
+    valid_ = valid;
+    trusted_ = false;
+    blocked_ = inherited_lock || !record_ok;
+    connection_digest_ = digest;
+    if (clear_record && record_ok) inherited_identity_lock_.clear();
+    save_ = {};
+    pending_fields_.clear();
+    pending_catalog_.clear();
+    ++generation_;
+}
+
+bool HostConfigClient::enabled() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return valid_ && !blocked_ && !stopping_;
+}
+
+std::string HostConfigClient::connection_status() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (server_id_.empty()) return "missing_instance";
+    if (blocked_) return "identity_locked";
+    if (!valid_) return "connection_not_configured";
+    return trusted_ ? "verified" : "verifying";
+}
+
+LocalHttpResult HostConfigClient::exchange(const Connection& connection, std::string_view method,
+    std::string_view path, std::string_view body, std::string_view revision, std::shared_ptr<HttpCancelState> cancel) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (connection.generation != generation_ || blocked_ || stopping_ || !valid_) return {};
+    }
+    HttpRequest request;
+    ScopedStringZero key_guard(request.bearer_token);
+    ScopedStringZero body_guard(request.body);
+    request.method = method;
+    request.url = connection.url + std::string(path);
+    request.bearer_token = connection.key;
+    request.expected_server_id = connection.server_id;
+    request.body = body;
+    request.if_match = revision;
+    if (!cancel) cancel = std::make_shared<HttpCancelState>();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (connection.generation != generation_ || blocked_ || stopping_ || !valid_) return {};
+        active_transfer_cancel_ = cancel;
+    }
+    LocalHttpResult response;
+    try { response = transfer_(request, cancel); }
+    catch (...) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (active_transfer_cancel_ == cancel) active_transfer_cancel_.reset();
+        throw;
+    }
+    std::function<void()> invalidate;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (active_transfer_cancel_ == cancel) active_transfer_cancel_.reset();
+        if (connection.generation != generation_) {
+            secure_zero(response.body.data(), response.body.size());
+            return {};
+        }
+        const bool denied = response.status_code == 401 || response.status_code == 403;
+        if (denied || ((response.ok || !response.server_id.empty()) && normalized_uuid(response.server_id) != connection.server_id)) {
+            blocked_ = true;
+            trusted_ = false;
+            inherited_identity_lock_ = connection_digest_;
+            if (!persist_identity_lock_locked(connection_digest_)) valid_ = false;
+            secure_zero(response.body.data(), response.body.size());
+            response.body.clear();
+            response.ok = false;
+            response.error_code = denied ? "auth_rejected" : "instance_mismatch";
+            invalidate = invalidated_;
+        }
+    }
+    if (invalidate) invalidate(); // 先撤下运行快照，再向管理入口返回错误。
+    return response;
+}
+
+bool HostConfigClient::connect(Connection& connection, std::shared_ptr<HttpCancelState> cancel, std::string& error) {
+    bool trusted = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        // 初始化快照可能早于旧 DLL 的迟到响应；真正鉴权前读取最终进程锁。
+        if (read_identity_lock_) {
+            std::string current;
+            try { current = read_identity_lock_(); } catch (...) { current = "invalid"; }
+            if (!current.empty() && (current.size() != 64 || current == connection_digest_)) {
+                inherited_identity_lock_ = std::move(current);
+                blocked_ = true;
+                trusted_ = false;
+            }
+        }
+        if (!valid_ || blocked_ || stopping_) { error = blocked_ ? "instance_locked" : "connection_not_configured"; return false; }
+        connection.url = url_;
+        connection.key = key_;
+        connection.server_id = server_id_;
+        connection.generation = generation_;
+        trusted = trusted_;
+    }
+    if (trusted) return true;
+    auto response = exchange(connection, "GET", "/v8/management/server/server-id", {}, {}, cancel);
+    ScopedStringZero body_guard(response.body);
+    JsonValue identity;
+    ScopedJsonZero guard(identity);
+    if (!response.ok || response.status_code != 200 || !json_parse(response.body, identity)) {
+        error = "identity_not_confirmed";
+        return false;
+    }
+    const auto* id = identity.find("server-id");
+    std::function<void()> invalidate;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (connection.generation != generation_) { error = "configuration_changed"; return false; }
+        if (!id || !id->is_string() || normalized_uuid(id->as_string()) != connection.server_id) {
+            blocked_ = true;
+            inherited_identity_lock_ = connection_digest_;
+            if (!persist_identity_lock_locked(connection_digest_)) valid_ = false;
+            invalidate = invalidated_;
+            error = "instance_mismatch";
+        } else if (stopping_) error = "configuration_changed";
+        else trusted_ = true;
+    }
+    if (invalidate) invalidate();
+    return error.empty();
+}
+
+HostConfigRead HostConfigClient::read_current(const Connection& connection, std::shared_ptr<HttpCancelState> cancel) {
+    HostConfigRead result;
+    auto response = exchange(connection, "GET", "/v8/management/config.yaml", {}, {}, cancel);
+    ScopedStringZero body_guard(response.body);
+    if (!response.ok || response.cancelled || response.status_code != 200 || response.etag.empty()) {
+        result.error = "config_read_failed";
+        return result;
+    }
+    JsonValue root;
+    ScopedJsonZero root_guard(root);
+    if (!parse_yaml_to_json(response.body, root) || !extract_provider_catalog(response.body, result.snapshot.catalog)) {
+        result.error = "invalid_config";
+        return result;
+    }
+    const auto* plugins = root.find("plugins");
+    const auto* configs = plugins ? plugins->find("configs") : nullptr;
+    const auto* node = configs ? configs->find("xingchi-turn-fold") : nullptr;
+    if (!node || !node->is_object()) { result.error = "plugin_node_missing"; return result; }
+    std::string yaml = json_stringify(*node);
+    ScopedStringZero yaml_guard(yaml);
+    result.snapshot.config = parse_plugin_config_yaml(yaml);
+    secure_zero(result.snapshot.config.management_key.data(), result.snapshot.config.management_key.size());
+    result.snapshot.config.management_key.clear();
+    if (!result.snapshot.config.valid) { result.error = "invalid_plugin_config"; return result; }
+    result.snapshot.revision = response.etag;
+    result.snapshot.plugin_fingerprint = plugin_node_fingerprint(*node);
+    result.snapshot.catalog_fingerprint = providers_fingerprint(root);
+    result.snapshot.settings_fingerprint = plugin_settings_fingerprint(*node);
+    result.ok = true;
+    return result;
+}
+
+void HostConfigClient::reconcile(const HostConfigSnapshot& snapshot) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if ((save_.outcome != SaveOutcome::Unknown && save_.outcome != SaveOutcome::WrittenPending) || save_.commit_id.empty()) return;
+    const auto fields = plugin_config_write_fields(snapshot.config, save_.commit_id);
+    if (snapshot.config.last_commit_id == save_.commit_id && configuration_fingerprint(fields) == pending_fields_) {
+        save_.outcome = SaveOutcome::WrittenPending;
+        save_.message = u8"已写入，运行生效待确认";
+    } else {
+        save_.outcome = SaveOutcome::Unknown;
+        save_.message = u8"结果未知：当前内容与原提交不符，请核对配置";
+    }
+}
+
+HostConfigRead HostConfigClient::read(std::shared_ptr<HttpCancelState> cancel) {
+    std::lock_guard<std::mutex> operation(io_mu_);
+    Connection connection;
+    ScopedStringZero key_guard(connection.key);
+    std::string error;
+    if (!connect(connection, cancel, error)) return {false, {}, error};
+    auto result = read_current(connection, cancel);
+    if (result.ok) reconcile(result.snapshot);
+    return result;
+}
+
+SaveResult HostConfigClient::persist(const PluginConfig& config, std::string_view expected_revision,
+                                     std::shared_ptr<HttpCancelState> cancel) {
+    std::lock_guard<std::mutex> operation(io_mu_);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (save_.outcome == SaveOutcome::Unknown || save_.outcome == SaveOutcome::WrittenPending) return save_;
+    }
+    Connection connection;
+    ScopedStringZero key_guard(connection.key);
+    std::string error;
+    if (!connect(connection, cancel, error)) return {SaveOutcome::NotWritten, {}, error};
+    auto before = read_current(connection, cancel);
+    if (!before.ok) return {SaveOutcome::NotWritten, {}, before.error};
+    if (expected_revision.empty() || before.snapshot.revision != expected_revision)
+        return {SaveOutcome::Conflict, {}, u8"配置已变化，请刷新后重试"};
+    const auto commit = new_rule_id();
+    const auto fields = plugin_config_write_fields(config, commit);
+    const std::string body = json_stringify(fields);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (generation_ != connection.generation) return {SaveOutcome::NotWritten, {}, "configuration_changed"};
+        save_ = {SaveOutcome::Unknown, commit, u8"结果未知"};
+        pending_fields_ = configuration_fingerprint(fields);
+        pending_catalog_ = before.snapshot.catalog_fingerprint;
+    }
+    LocalHttpResult written;
+    try {
+        written = exchange(connection, "PATCH", "/v8/management/config/plugins/configs/xingchi-turn-fold", body, before.snapshot.revision, cancel);
+    } catch (...) { /* 可能已提交，走回读而非再次写。 */ }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (generation_ != connection.generation) return {SaveOutcome::Unknown, commit, u8"结果未知"};
+        if (written.ok && !written.cancelled && (written.status_code == 409 || written.status_code == 412)) {
+            save_ = {SaveOutcome::Conflict, commit, u8"保存冲突，未写入"};
+            return save_;
+        }
+        if (written.ok && !written.cancelled && written.status_code == 200) {
+            save_ = {SaveOutcome::WrittenPending, commit, u8"已写入，运行生效待确认"};
+            return save_;
+        }
+    }
+    try {
+        // 原操作取消不应阻止核对；新读也必须经过相同实例门禁。
+        auto after = read_current(connection, recovery_cancel_);
+        if (after.ok) reconcile(after.snapshot);
+    } catch (...) {}
+    return save_state();
+}
+
+SaveResult HostConfigClient::save_state() const { std::lock_guard<std::mutex> lock(mu_); return save_; }
+
+bool HostConfigClient::pending_matches(const PluginConfig& config) const {
+    const auto digest = configuration_fingerprint(plugin_config_write_fields(config, config.last_commit_id));
+    std::lock_guard<std::mutex> lock(mu_);
+    return !stopping_ && !blocked_ && !save_.commit_id.empty() && save_.commit_id == config.last_commit_id &&
+           (save_.outcome == SaveOutcome::WrittenPending || save_.outcome == SaveOutcome::Unknown) && digest == pending_fields_;
+}
+
+bool HostConfigClient::confirm_applied(std::string_view commit_id, std::string_view catalog_fingerprint,
+                                     const PluginConfig* applied_config) {
+    const auto digest = applied_config ? configuration_fingerprint(plugin_config_write_fields(*applied_config, applied_config->last_commit_id)) : std::string();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (blocked_ || stopping_ || save_.outcome != SaveOutcome::WrittenPending || save_.commit_id != commit_id ||
+        pending_catalog_ != catalog_fingerprint || (applied_config && digest != pending_fields_)) return false;
+    save_.outcome = SaveOutcome::Applied;
+    save_.message = u8"保存成功，已生效";
+    return true;
+}
+
+} // namespace xctf

@@ -1,11 +1,18 @@
+[CmdletBinding()]
 param(
-    [switch]$TestOnly
+    [switch]$TestOnly,
+    [switch]$BuildOnly,
+    [string[]]$Case,
+    [string]$OutputDir
 )
 
 $ErrorActionPreference = "Stop"
+if ($BuildOnly -and $Case.Count -gt 0) {
+    throw "-BuildOnly and -Case cannot be combined"
+}
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$BuildDir = Join-Path $Root "build"
+$BuildDir = if ($OutputDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir) } else { Join-Path $Root "build" }
 if (-not (Test-Path $BuildDir)) {
     New-Item -ItemType Directory -Force $BuildDir | Out-Null
 }
@@ -23,19 +30,20 @@ $CoreSources = @(
     "src\local_http.cpp",
     "src\provider_autodetect.cpp",
     "src\folder.cpp",
+    "src\management.cpp",
     "src\plugin_core.cpp"
-) | Where-Object { Test-Path (Join-Path $Root $_) } | ForEach-Object { "`"$_`"" }
+) | ForEach-Object { '"{0}"' -f (Join-Path $Root $_) }
 
 $CoreList = $CoreSources -join " "
-$CommonFlags = "/nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W4 /WX /Isrc"
+$CommonFlags = "/nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W4 /WX /I`"$Root\src`""
 
+$DllOut = Join-Path $BuildDir "xingchi-turn-fold-v0.2.3.dll"
 if (-not $TestOnly) {
     $AbiPath = Join-Path $Root "src\plugin_abi.cpp"
     if (-not (Test-Path $AbiPath)) {
         throw "src\plugin_abi.cpp not found"
     }
-    $DllOut = "build\xingchi-turn-fold-v0.2.3.dll"
-    $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags /LD $CoreList `"src\plugin_abi.cpp`" /Fo:build\ /Fe:`"$DllOut`" /link /NOLOGO winhttp.lib"
+    $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$BuildDir`" && cl $CommonFlags /LD $CoreList `"$AbiPath`" /Fo:.\ /Fe:`"$DllOut`" /link /NOLOGO winhttp.lib shell32.lib"
     Write-Host "[BUILD] DLL -> $DllOut"
     cmd /c $DllCmd
     if ($LASTEXITCODE -ne 0) {
@@ -43,14 +51,23 @@ if (-not $TestOnly) {
     }
 }
 
-$TestExe = "build\tests.exe"
-$TestCmd = "call `"$Vcvars`" >nul && cd /d `"$Root`" && cl $CommonFlags $CoreList `"tests\test_main.cpp`" /Fo:build\ /Fe:`"$TestExe`" /link /NOLOGO winhttp.lib ws2_32.lib"
+$TestExe = Join-Path $BuildDir "tests.exe"
+$TestCmd = "call `"$Vcvars`" >nul && cd /d `"$BuildDir`" && cl $CommonFlags $CoreList `"$(Join-Path $Root 'tests\test_main.cpp')`" /Fo:.\ /Fe:`"$TestExe`" /link /NOLOGO winhttp.lib shell32.lib ws2_32.lib"
 Write-Host "[BUILD] Tests -> $TestExe"
 cmd /c $TestCmd
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-Write-Host "[RUN] $TestExe"
-& (Join-Path $Root $TestExe)
+if ($BuildOnly) {
+    exit 0
+}
+
+if ($Case.Count -gt 0) {
+    Write-Host "[RUN] $TestExe --case $($Case -join ' ')"
+    & $TestExe --case @Case
+} else {
+    Write-Host "[RUN] $TestExe"
+    & $TestExe
+}
 exit $LASTEXITCODE

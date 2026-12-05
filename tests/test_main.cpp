@@ -18,6 +18,7 @@
 #include "folder.hpp"
 #include "json.hpp"
 #include "local_http.hpp"
+#include "management.hpp"
 #include "plugin_core.hpp"
 #include "provider_autodetect.hpp"
 #include "sha256.hpp"
@@ -1769,7 +1770,13 @@ void test_rpc_register_and_reconfigure() {
     if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.3"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
-    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 8);
+    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 9);
+    bool has_instance_field = false;
+    if (meta && meta->find("ConfigFields")) for (const auto& field : meta->find("ConfigFields")->as_array()) {
+        const auto* name = field.find("Name");
+        if (name && name->is_string() && name->as_string() == "management_server_id") has_instance_field = true;
+    }
+    CHECK(has_instance_field);
     const JsonValue* caps = res->find("capabilities");
     CHECK(caps && caps->find("request_interceptor") && caps->find("request_interceptor")->as_bool());
     CHECK(caps && caps->find("request_interceptor_omit_body_before") &&
@@ -1854,6 +1861,38 @@ void test_rpc_intercept_after_host_routing_and_cache() {
     CHECK_EQ(count_claude_assistant_turns(decoded), 45);
 }
 
+const char* kSyntheticInstance = "87654321-1234-4234-8234-123456789abc";
+
+std::string with_instance_id(std::string_view yaml) {
+    xctf::JsonValue node;
+    CHECK(xctf::parse_yaml_to_json(yaml, node));
+    node.set("management_server_id", xctf::JsonValue::make_string(kSyntheticInstance));
+    return xctf::json_stringify(node);
+}
+
+xctf::LocalHttpResult legacy_config_response(std::string_view url, std::string_view providers, std::string_view plugin_yaml) {
+    using namespace xctf;
+    LocalHttpResult response;
+    response.ok = true;
+    response.status_code = 200;
+    response.server_id = kSyntheticInstance;
+    if (url.find("/server/server-id") != std::string_view::npos) {
+        response.body = "{\"server-id\":\"" + std::string(kSyntheticInstance) + "\"}";
+        return response;
+    }
+    JsonValue root, node;
+    CHECK(parse_yaml_to_json(providers, root));
+    CHECK(parse_yaml_to_json(plugin_yaml, node));
+    JsonValue configs = JsonValue::make_object();
+    configs.set("xingchi-turn-fold", std::move(node));
+    JsonValue plugins = JsonValue::make_object();
+    plugins.set("configs", std::move(configs));
+    root.set("plugins", std::move(plugins));
+    response.body = json_stringify(root);
+    response.etag = "\"" + sha256_hex(response.body) + "\"";
+    return response;
+}
+
 void test_rpc_cache_invalidation_generation_interleaving() {
     using namespace xctf;
     ScopedTestWatchdog watchdog(10000);
@@ -1863,6 +1902,7 @@ void test_rpc_cache_invalidation_generation_interleaving() {
     auto in_http_fut = in_http_call.get_future();
     auto release_fut = release_http_call.get_future().share();
     std::atomic<int> call_num{0};
+    const std::string plugin_yaml = with_instance_id("management_url: http://127.0.0.1:8317\nmanagement_key: tok\n");
 
     const std::string stale_yaml =
         "api-keys:\n  codex:\n    - name: \"星驰API-Stale\"\n      base-url: \"https://api.example-xc.test/v1\"\n      keys:\n        - api-key: \"sk-test-codex-001\"\n";
@@ -1875,27 +1915,22 @@ void test_rpc_cache_invalidation_generation_interleaving() {
             return true;
         },
         nullptr,
-        [&](std::string_view, std::string_view, std::shared_ptr<HttpCancelState>) -> LocalHttpResult {
-            int n = call_num.fetch_add(1);
-            LocalHttpResult r;
-            r.ok = true;
-            r.status_code = 200;
+        [&](std::string_view url, std::string_view, std::shared_ptr<HttpCancelState>) -> LocalHttpResult {
+            if (url.find("/server/server-id") != std::string_view::npos) return legacy_config_response(url, {}, plugin_yaml);
+            const int n = call_num.fetch_add(1);
             if (n == 0) {
                 in_http_call.set_value();
-                release_fut.wait();
-                r.body = stale_yaml; // stale generation tries to return xingchi provider
-            } else {
-                r.body = fresh_yaml; // new generation has NO xingchi provider
+                CHECK(release_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
             }
-            return r;
+            return legacy_config_response(url, n == 0 ? stale_yaml : fresh_yaml, plugin_yaml);
         });
 
-    std::string cfg_b64 = base64_encode("management_url: \"http://127.0.0.1:8317\"\nmanagement_key: \"tok\"\n");
+    std::string cfg_b64 = base64_encode(plugin_yaml);
     std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_b64 + "\"}";
     std::string out;
     CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
 
-    in_http_fut.wait();
+    CHECK(in_http_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     // Reconfigure increments cache_gen_ while call #0 is still in flight
     CHECK_EQ(core.handle_call("plugin.reconfigure", reg_req, out), 0);
     release_http_call.set_value();
@@ -2621,11 +2656,24 @@ private:
                 FD_ZERO(&crfds);
                 FD_SET(c, &crfds);
                 timeval rtv{0, 50000};
-                if (select(0, &crfds, nullptr, nullptr, &rtv) <= 0) break;
+                if (select(0, &crfds, nullptr, nullptr, &rtv) <= 0) continue;
                 int n = recv(c, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
-                if (req.find("\r\n\r\n") != std::string::npos) break;
+                const size_t header_end = req.find("\r\n\r\n");
+                if (header_end != std::string::npos) {
+                    std::string headers = req.substr(0, header_end);
+                    for (char& ch : headers) {
+                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                    }
+                    size_t body_size = 0;
+                    const size_t length_pos = headers.find("\r\ncontent-length:");
+                    if (length_pos != std::string::npos) {
+                        const auto value = headers.substr(length_pos + 17);
+                        body_size = static_cast<size_t>(std::strtoull(value.c_str(), nullptr, 10));
+                    }
+                    if (req.size() - header_end - 4 >= body_size) break;
+                }
             }
             if (handler_) {
                 handler_(c, req);
@@ -2642,6 +2690,133 @@ private:
     std::atomic<bool> stop_{false};
     std::thread server_thread_;
 };
+
+void test_loopback_http_stub_reads_fragmented_body() {
+    ScopedTestWatchdog watchdog(6000);
+    WSADATA wsa{};
+    CHECK_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
+    {
+        std::promise<std::string> captured;
+        auto result = captured.get_future();
+        LoopbackHttpStub stub([&](SOCKET, const std::string& request) {
+            captured.set_value(request);
+        });
+        SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(client != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(stub.port());
+        CHECK_EQ(connect(client, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        const std::string header = "PATCH /test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16384\r\n\r\n";
+        CHECK_EQ(send(client, header.data(), static_cast<int>(header.size()), 0), static_cast<int>(header.size()));
+        // 头和正文分开到达，旧桩会过早调用处理器并漏掉正文。
+        Sleep(80);
+        const std::string body(16384, 'x');
+        for (size_t offset = 0; offset < body.size();) {
+            const int count = send(client, body.data() + offset,
+                                   static_cast<int>(std::min<size_t>(1024, body.size() - offset)), 0);
+            if (count <= 0) break;
+            offset += static_cast<size_t>(count);
+        }
+        shutdown(client, SD_SEND);
+        CHECK(result.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        if (result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            CHECK_EQ(result.get(), header + body);
+        }
+        closesocket(client);
+    }
+    WSACleanup();
+}
+
+void test_local_http_request_headers_body_and_cancel() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    WSADATA wsa{};
+    CHECK_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
+    {
+        std::promise<std::string> captured;
+        auto incoming = captured.get_future();
+        LoopbackHttpStub stub([&](SOCKET client, const std::string& request) {
+            captured.set_value(request);
+            const char* response = "HTTP/1.1 200 OK\r\nETag: \"revision-2\"\r\n"
+                "X-Cpa-Server-Id: 87654321-1234-4234-8234-123456789abc\r\n"
+                "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+            send(client, response, static_cast<int>(std::strlen(response)), 0);
+        });
+        HttpRequest request;
+        request.method = "PATCH";
+        request.url = stub.url("/v8/management/config/plugins/configs/xingchi-turn-fold");
+        request.bearer_token = "synthetic-write-token";
+        request.body = "{\"rules\":[],\"padding\":\"" + std::string(8192, 'x') + "\"}";
+        request.if_match = "\"revision-1\"";
+        request.expected_server_id = "87654321-1234-4234-8234-123456789abc";
+        const auto result = winhttp_local_request(request, std::make_shared<HttpCancelState>());
+        CHECK(result.ok);
+        CHECK(!result.cancelled);
+        CHECK_EQ(result.status_code, 200);
+        CHECK_EQ(result.body, std::string("{}"));
+        CHECK_EQ(result.etag, std::string("\"revision-2\""));
+        CHECK_EQ(result.server_id, request.expected_server_id);
+        CHECK(incoming.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        if (incoming.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const std::string wire = incoming.get();
+            CHECK(wire.find("PATCH /v8/management/config/plugins/configs/xingchi-turn-fold HTTP/1.1\r\n") == 0);
+            CHECK(wire.find("Authorization: Bearer synthetic-write-token\r\n") != std::string::npos);
+            CHECK(wire.find("Content-Type: application/json\r\n") != std::string::npos);
+            CHECK(wire.find("If-Match: \"revision-1\"\r\n") != std::string::npos);
+            const size_t end = wire.find("\r\n\r\n");
+            CHECK(end != std::string::npos);
+            if (end != std::string::npos) CHECK_EQ(wire.substr(end + 4), request.body);
+        }
+        CHECK_EQ(winhttp_active_handle_count(), 0);
+    }
+    for (const int status : {400, 412, 500}) {
+        LoopbackHttpStub stub([&](SOCKET client, const std::string&) {
+            const std::string response = "HTTP/1.1 " + std::to_string(status) +
+                " Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+            send(client, response.data(), static_cast<int>(response.size()), 0);
+        });
+        HttpRequest request;
+        request.method = "PUT";
+        request.url = stub.url("/write");
+        request.body = "{}";
+        const auto result = winhttp_local_request(request, std::make_shared<HttpCancelState>());
+        // ok 表示完整 HTTP 交换，不替代管理层对状态码的判定。
+        CHECK(result.ok);
+        CHECK_EQ(result.status_code, status);
+        CHECK_EQ(result.body, std::string("error"));
+        CHECK_EQ(winhttp_active_handle_count(), 0);
+    }
+    {
+        std::promise<void> accepted;
+        auto accepted_event = accepted.get_future();
+        auto cancel = std::make_shared<HttpCancelState>();
+        std::atomic<bool> release{false};
+        LoopbackHttpStub stub([&](SOCKET, const std::string&) {
+            accepted.set_value();
+            for (int step = 0; step < 100 && !release.load(); ++step) Sleep(10);
+        });
+        HttpRequest request;
+        request.method = "PATCH";
+        request.url = stub.url("/write");
+        request.body = "{}";
+        auto pending = std::async(std::launch::async, [&] {
+            return winhttp_local_request(request, cancel);
+        });
+        CHECK(accepted_event.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        const auto started = std::chrono::steady_clock::now();
+        cancel->cancel();
+        CHECK(pending.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready);
+        const auto result = pending.get();
+        CHECK(!result.ok);
+        CHECK(result.cancelled);
+        CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1500));
+        CHECK_EQ(winhttp_active_handle_count(), 0);
+        release.store(true);
+    }
+    WSACleanup();
+}
 
 void test_local_http_async_no_proxy_and_cancel() {
     using namespace xctf;
@@ -2840,6 +3015,1756 @@ void test_local_http_async_no_proxy_and_cancel() {
     }
 
     WSACleanup();
+}
+
+struct SyntheticManagementHost {
+    xctf::JsonValue plugin;
+    std::string server_id = "87654321-1234-4234-8234-123456789abc";
+    int revision = 1;
+    int patch_status = 200;
+    bool commit_patch = true;
+    bool disconnect = false;
+    bool unreadable = false;
+    int requests = 0;
+    int writes = 0;
+    std::string last_patch;
+
+    SyntheticManagementHost() {
+        CHECK(xctf::json_parse(R"({"enabled":true,"priority":7,"opaque_host_field":{"keep":true},"trigger_turns":88,"keep_turns":33,"target_name_prefix":"old"})", plugin));
+    }
+    std::string etag() const { return "\"r" + std::to_string(revision) + "\""; }
+    xctf::PluginConfig connection() const {
+        xctf::PluginConfig cfg;
+        cfg.management_url = "http://127.0.0.1:8317";
+        cfg.management_key = "synthetic-management-key";
+        cfg.management_server_id = "87654321-1234-4234-8234-123456789abc";
+        return cfg;
+    }
+    xctf::LocalHttpResult request(const xctf::HttpRequest& req, std::shared_ptr<xctf::HttpCancelState>) {
+        using namespace xctf;
+        ++requests;
+        LocalHttpResult result;
+        result.ok = true;
+        result.status_code = 200;
+        result.server_id = server_id;
+        result.etag = etag();
+        CHECK_EQ(req.bearer_token, std::string("synthetic-management-key"));
+        if (req.url == "http://127.0.0.1:8317/v8/management/server/server-id") {
+            CHECK_EQ(req.method, std::string("GET"));
+            result.body = "{\"server-id\":\"" + server_id + "\"}";
+        } else if (req.url == "http://127.0.0.1:8317/v8/management/config.yaml") {
+            CHECK_EQ(req.method, std::string("GET"));
+            if (unreadable) { result.ok = false; return result; }
+            result.body = "api-keys: {}\nplugins:\n  configs:\n    sibling: {sentinel: keep}\n    xingchi-turn-fold: " + json_stringify(plugin) + "\n";
+        } else if (req.url == "http://127.0.0.1:8317/v8/management/config/plugins/configs/xingchi-turn-fold") {
+            CHECK_EQ(req.method, std::string("PATCH"));
+            ++writes;
+            last_patch = req.body;
+            if (req.if_match != etag()) { result.status_code = 412; return result; }
+            JsonValue update;
+            CHECK(json_parse(req.body, update));
+            CHECK(update.find("enabled") == nullptr && update.find("priority") == nullptr);
+            CHECK(update.find("management_key") == nullptr && update.find("opaque_host_field") == nullptr);
+            if (commit_patch) {
+                for (const auto& field : update.as_object()) plugin.set(field.first, field.second);
+                ++revision;
+            }
+            result.status_code = patch_status;
+            result.ok = !disconnect;
+            result.etag = etag();
+            result.body = "{}";
+        } else {
+            CHECK(false); // 固定端点之外的请求会使测试失败，不能吞掉供应商误写。
+            result.status_code = 404;
+        }
+        return result;
+    }
+};
+
+void test_persist_etag_conflict_and_protection() {
+    using namespace xctf;
+    SyntheticManagementHost remote;
+    HostConfigClient client([&](const auto& req, auto cancel) { return remote.request(req, cancel); });
+    client.configure(remote.connection());
+    auto cancel = std::make_shared<HttpCancelState>();
+    auto initial = client.read(cancel);
+    CHECK(initial.ok);
+    PluginConfig next;
+    next.config_version = 2;
+    next.rules_migrated = true;
+    next.trigger_turns = 80;
+    next.keep_turns = 30;
+    // stale page revision: the real client must refuse before any PATCH.
+    ++remote.revision;
+    const auto conflict = client.persist(next, initial.snapshot.revision, cancel);
+    CHECK(conflict.outcome == SaveOutcome::Conflict);
+    CHECK_EQ(remote.writes, 0);
+    const auto current = client.read(cancel);
+    const auto saved = client.persist(next, current.snapshot.revision, cancel);
+    CHECK(saved.outcome == SaveOutcome::WrittenPending);
+    CHECK_EQ(remote.writes, 1);
+    CHECK(remote.plugin.find("enabled")->as_bool());
+    int64_t priority = 0;
+    CHECK(remote.plugin.find("priority")->as_int64(priority));
+    CHECK_EQ(priority, int64_t(7));
+    CHECK(remote.plugin.find("opaque_host_field")->find("keep")->as_bool());
+    CHECK_EQ(remote.plugin.find("target_name_prefix")->as_string(), std::string("old"));
+    CHECK(remote.plugin.find("rules_migrated")->as_bool());
+    CHECK_EQ(remote.plugin.find("last_commit_id")->as_string(), saved.commit_id);
+    for (const int status : {409, 412}) {
+        SyntheticManagementHost failed;
+        failed.commit_patch = false;
+        failed.patch_status = status;
+        HostConfigClient other([&](const auto& req, auto token) { return failed.request(req, token); });
+        other.configure(failed.connection());
+        const auto read = other.read(cancel);
+        CHECK(other.persist(next, read.snapshot.revision, cancel).outcome == SaveOutcome::Conflict);
+        CHECK(failed.plugin.find("rules_migrated") == nullptr);
+        CHECK_EQ(failed.writes, 1);
+    }
+}
+
+void test_persist_disk_vs_runtime_confirmation() {
+    using namespace xctf;
+    for (int variant = 0; variant < 4; ++variant) {
+        SyntheticManagementHost remote;
+        remote.patch_status = 500;
+        remote.disconnect = variant >= 2;
+        remote.commit_patch = variant != 1;
+        HostConfigClient client([&](const auto& req, auto cancel) {
+            auto response = remote.request(req, cancel);
+            if (req.method == "PATCH" && variant == 3) remote.unreadable = true;
+            return response;
+        });
+        client.configure(remote.connection());
+        auto cancel = std::make_shared<HttpCancelState>();
+        const auto before = client.read(cancel);
+        PluginConfig next;
+        next.rules_migrated = true;
+        next.config_version = 2;
+        const auto result = client.persist(next, before.snapshot.revision, cancel);
+        if (variant == 1 || variant == 3) {
+            CHECK(result.outcome == SaveOutcome::Unknown);
+            const int writes = remote.writes;
+            CHECK(client.persist(next, before.snapshot.revision, cancel).outcome == SaveOutcome::Unknown);
+            CHECK_EQ(remote.writes, writes);
+            CHECK(!client.confirm_applied(result.commit_id, before.snapshot.catalog_fingerprint));
+        } else {
+            CHECK(result.outcome == SaveOutcome::WrittenPending);
+            CHECK(client.save_state().outcome == SaveOutcome::WrittenPending);
+            CHECK(!client.confirm_applied("stale-commit", before.snapshot.catalog_fingerprint));
+            CHECK(client.confirm_applied(result.commit_id, before.snapshot.catalog_fingerprint));
+            CHECK(client.save_state().outcome == SaveOutcome::Applied);
+        }
+    }
+}
+
+void test_management_target_identity() {
+    using namespace xctf;
+    SyntheticManagementHost remote;
+    HostConfigClient client([&](const auto& req, auto cancel) { return remote.request(req, cancel); });
+    auto cancel = std::make_shared<HttpCancelState>();
+    auto connection = remote.connection();
+    connection.management_server_id.clear();
+    client.configure(connection);
+    CHECK(!client.read(cancel).ok);
+    CHECK_EQ(remote.requests, 0);
+    connection.management_server_id = "87654321-1234-4234-8234-123456789abd";
+    client.configure(connection);
+    CHECK(!client.read(cancel).ok);
+    CHECK_EQ(remote.requests, 1);
+    client.configure(connection); // 同配置的重载不得清除错实例锁。
+    CHECK(!client.read(cancel).ok);
+    CHECK(!client.read(cancel).ok);
+    CHECK_EQ(remote.requests, 1);
+    connection = remote.connection();
+    client.configure(connection);
+    CHECK(client.read(cancel).ok);
+    CHECK_EQ(remote.requests, 3); // 一次身份 + 一次配置；先前错实例那次不得访问配置。
+    for (const char* address : {"http://192.0.2.1:8317", "http://localhost:8317", "http://127.0.0.1.evil.test", "http://user@127.0.0.1:8317", "http://127.0.0.1:8317?target=elsewhere"}) {
+        connection.management_url = address;
+        client.configure(connection);
+        const int old_requests = remote.requests;
+        CHECK(!client.read(cancel).ok);
+        CHECK_EQ(remote.requests, old_requests);
+    }
+}
+
+bool runtime_request(xctf::PluginCore& core, std::string_view id, std::string_view auth,
+                     std::string_view routed, std::string_view actual, bool before);
+
+void test_legacy_without_instance_id() {
+    using namespace xctf;
+    for (bool manual : {false, true}) {
+        std::atomic<int> network{0};
+        PluginCore core(nullptr, nullptr, [&](auto, auto, auto) {
+            ++network;
+            LocalHttpResult reply;
+            reply.ok = true;
+            reply.status_code = 200;
+            reply.body = "api-keys: {}\n";
+            return reply;
+        });
+        const std::string yaml = std::string("management_key: synthetic-local\ntrigger_turns: 4\nkeep_turns: 2\n") +
+            (manual ? "target_auth_ids: [manual-key]\n" : "");
+        std::string out;
+        CHECK_EQ(core.handle_call("plugin.register", "{\"config_yaml\":\"" + base64_encode(yaml) + "\"}", out), 0);
+        CHECK(runtime_request(core, "manual", "manual-key", "p/a", "m", false) == manual);
+        CHECK(!runtime_request(core, "prefix", "prefix-key", "p/a", "m", false));
+        core.shutdown();
+        CHECK_EQ(network.load(), 0);
+    }
+}
+
+struct RulesRuntimeFixture {
+    xctf::ProviderCatalog catalog;
+    xctf::PluginConfig config;
+    std::string full_yaml;
+    std::string plugin_yaml;
+    std::shared_ptr<xctf::HostBootContext> boot;
+    std::vector<std::string> target_ids;
+    std::string other_id;
+
+    RulesRuntimeFixture() {
+        using namespace xctf;
+        const std::string providers = R"(api-keys:
+  openai-compatibility:
+    - name: selected
+      prefix: p
+      base-url: https://selected.test/v1
+      keys: [{api-key: first}, {api-key: second}]
+      models: [{name: m, alias: a}, {name: n, alias: a}, {name: 'm(high)', alias: literal}]
+    - name: other
+      prefix: o
+      base-url: https://other.test/v1
+      keys: [{api-key: other}]
+      models: [{name: m, alias: a}]
+)";
+        CHECK(extract_provider_catalog(providers, catalog));
+        config.rules_migrated = true;
+        config.config_version = 2;
+        config.trigger_turns = 4;
+        config.keep_turns = 2;
+        config.management_url = "http://127.0.0.1:8317";
+        config.management_key = "synthetic-runtime-admin";
+        config.management_server_id = "87654321-1234-4234-8234-123456789abc";
+        for (const auto& provider : catalog.providers) {
+            if (provider.provider_name == "selected") {
+                FoldRule rule;
+                rule.id = "selected-rule";
+                rule.provider_key = provider.provider_key;
+                rule.provider_name = provider.provider_name;
+                rule.models = {"m"};
+                rule.enabled = true;
+                config.rules.push_back(rule);
+                for (const auto& key : provider.credentials) target_ids.push_back(key.auth_id);
+            } else other_id = provider.credentials[0].auth_id;
+        }
+        config.target_auth_ids.push_back(other_id); // Rules 模式下旧名单不可绕过。
+        JsonValue fields = plugin_config_write_fields(config, "startup-commit");
+        fields.set("enabled", JsonValue::make_bool(true));
+        fields.set("management_url", JsonValue::make_string(config.management_url));
+        fields.set("management_key", JsonValue::make_string(config.management_key));
+        fields.set("management_server_id", JsonValue::make_string(config.management_server_id));
+        fields.set("target_auth_ids", JsonValue::make_string(other_id));
+        plugin_yaml = json_stringify(fields);
+        full_yaml = providers + "plugins:\n  configs:\n    xingchi-turn-fold: " + plugin_yaml + "\n";
+        boot = std::make_shared<HostBootContext>();
+        boot->process_id = 4100;
+        boot->created_at = 100;
+        boot->config_modified_at = 90;
+        boot->config_path = "C:\\synthetic\\config.yaml";
+        boot->config_sha256 = sha256_hex(full_yaml);
+        JsonValue lifecycle_defaults = fields;
+        lifecycle_defaults.set("priority", JsonValue::make_int(0));
+        boot->plugin_fingerprint = configuration_fingerprint(lifecycle_defaults);
+        boot->save_process_marker = [](std::string_view) { return true; };
+        boot->startup_config_unchanged = [] { return true; };
+    }
+
+    std::string lifecycle() const {
+        return "{\"schema_version\":7,\"config_yaml\":\"" + xctf::base64_encode(plugin_yaml) + "\"}";
+    }
+    bool host(std::string_view method, std::string_view, std::string& out) const {
+        using namespace xctf;
+        if (method != "host.auth.models") { out = R"({"ok":true,"result":{}})"; return true; }
+        JsonValue rows = JsonValue::make_array();
+        for (const auto& provider : catalog.providers) for (const auto& key : provider.credentials) {
+            JsonValue row = JsonValue::make_object();
+            row.set("id", JsonValue::make_string(key.auth_id));
+            row.set("auth_index", JsonValue::make_string("synthetic-index"));
+            row.set("provider", JsonValue::make_string(provider.provider_type));
+            JsonValue models = JsonValue::make_array();
+            for (const auto& model : key.routing_models) models.as_array().push_back(JsonValue::make_string(model.alias.empty() ? model.name : model.alias));
+            row.set("models", std::move(models));
+            rows.as_array().push_back(std::move(row));
+        }
+        JsonValue result = JsonValue::make_object();
+        result.set("credentials", std::move(rows));
+        JsonValue response = JsonValue::make_object();
+        response.set("ok", JsonValue::make_bool(true));
+        response.set("result", std::move(result));
+        out = json_stringify(response);
+        return true;
+    }
+    xctf::LocalHttpResult get(std::string_view url, std::string_view, std::shared_ptr<xctf::HttpCancelState>) const {
+        xctf::LocalHttpResult response;
+        response.ok = true;
+        response.status_code = 200;
+        response.body = url.find("/server/server-id") != std::string_view::npos
+            ? "{\"server-id\":\"" + config.management_server_id + "\"}" : full_yaml;
+        response.etag = "\"" + xctf::sha256_hex(full_yaml) + "\"";
+        response.server_id = config.management_server_id;
+        return response;
+    }
+};
+
+bool runtime_request(xctf::PluginCore& core, std::string_view id, std::string_view auth,
+                     std::string_view routed, std::string_view actual, bool before = true) {
+    using namespace xctf;
+    JsonValue request;
+    CHECK(json_parse(make_intercept_req_json("claude", "index", make_claude_tool_req(10), false, auth), request));
+    request.set("RequestID", JsonValue::make_string(std::string(id)));
+    request.set("RequestedModel", JsonValue::make_string("client-original"));
+    request.set("Model", JsonValue::make_string(std::string(routed)));
+    std::string out;
+    if (before) CHECK_EQ(core.handle_call("request.intercept_before", json_stringify(request), out), 0);
+    request.set("Model", JsonValue::make_string(std::string(actual)));
+    CHECK_EQ(core.handle_call("request.intercept_after", json_stringify(request), out), 0);
+    JsonValue response;
+    CHECK(json_parse(out, response));
+    const auto* result = response.find("result");
+    const bool folded = result && result->find("Body");
+    if (folded) {
+        std::string body;
+        CHECK(base64_decode(result->find("Body")->as_string(), body));
+        CHECK(body.find("assistant") != std::string::npos || body.find("tool") != std::string::npos);
+    } else CHECK_EQ(out, std::string(R"({"ok":true,"result":{}})"));
+    return folded;
+}
+
+void test_migration_commit_before_snapshot() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(15000);
+    for (bool restart : {false, true}) {
+        RulesRuntimeFixture fixture;
+        JsonValue root;
+        CHECK(parse_yaml_to_json(fixture.full_yaml, root));
+        PluginConfig old = fixture.config;
+        old.rules_migrated = false;
+        old.config_version = 1;
+        old.rules.clear();
+        JsonValue node = plugin_config_write_fields(old, "");
+        node.set("enabled", JsonValue::make_bool(true));
+        node.set("management_url", JsonValue::make_string(old.management_url));
+        node.set("management_key", JsonValue::make_string(old.management_key));
+        node.set("management_server_id", JsonValue::make_string(old.management_server_id));
+        node.set("target_name_prefix", JsonValue::make_string(""));
+        JsonValue ids = JsonValue::make_array();
+        ids.as_array().push_back(JsonValue::make_string(fixture.target_ids[0]));
+        node.set("target_auth_ids", std::move(ids));
+        root.find("plugins")->find("configs")->set("xingchi-turn-fold", node);
+        const std::string startup = json_stringify(root);
+        fixture.boot->config_sha256 = sha256_hex(startup);
+        JsonValue with_defaults = node;
+        with_defaults.set("priority", JsonValue::make_int(0));
+        fixture.boot->plugin_fingerprint = configuration_fingerprint(with_defaults);
+        std::mutex remote_mu;
+        std::atomic<int> writes{0};
+        std::promise<void> committed;
+        auto committed_event = committed.get_future();
+        const auto transfer = [&](const HttpRequest& req, std::shared_ptr<HttpCancelState>) {
+            std::lock_guard<std::mutex> guard(remote_mu);
+            LocalHttpResult response;
+            response.ok = true;
+            response.status_code = 200;
+            response.server_id = old.management_server_id;
+            response.etag = "\"" + sha256_hex(json_stringify(root)) + "\"";
+            if (req.url.find("/server/server-id") != std::string::npos) {
+                response.body = "{\"server-id\":\"" + old.management_server_id + "\"}";
+            } else if (req.method == "PATCH") {
+                CHECK_EQ(req.if_match, response.etag);
+                JsonValue patch;
+                CHECK(json_parse(req.body, patch));
+                CHECK(patch.find("rules_migrated") && patch.find("rules"));
+                for (const auto& field : patch.as_object()) node.set(field.first, field.second);
+                root.find("plugins")->find("configs")->set("xingchi-turn-fold", node);
+                ++writes;
+                committed.set_value();
+                response.status_code = 500; // 已落盘的错误响应，不能当作回滚。
+            } else response.body = json_stringify(root);
+            return response;
+        };
+        auto core = std::make_unique<PluginCore>([&](auto method, auto req, auto& out) { return fixture.host(method, req, out); },
+            nullptr, nullptr, fixture.boot, transfer);
+        std::string out;
+        CHECK_EQ(core->handle_call("plugin.register", "{\"config_yaml\":\"" + base64_encode(json_stringify(node)) + "\"}", out), 0);
+        CHECK(committed_event.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK_EQ(writes.load(), 1);
+        CHECK(!runtime_request(*core, "before-application", fixture.target_ids[1], "p/a", "m"));
+        std::string durable;
+        {
+            std::lock_guard<std::mutex> guard(remote_mu);
+            durable = json_stringify(node);
+            CHECK(node.find("rules_migrated")->as_bool());
+        }
+        if (restart) {
+            core->shutdown();
+            auto new_boot = std::make_shared<HostBootContext>(*fixture.boot);
+            new_boot->created_at = 200;
+            new_boot->previous_process_marker = "4100:100:restart";
+            new_boot->config_modified_at = 150;
+            {
+                std::lock_guard<std::mutex> guard(remote_mu);
+                new_boot->config_sha256 = sha256_hex(json_stringify(root));
+                JsonValue normalized = node;
+                normalized.set("priority", JsonValue::make_int(0));
+                new_boot->plugin_fingerprint = configuration_fingerprint(normalized);
+            }
+            core = std::make_unique<PluginCore>([&](auto method, auto req, auto& value) { return fixture.host(method, req, value); },
+                nullptr, nullptr, new_boot, transfer);
+            CHECK_EQ(core->handle_call("plugin.register", "{\"config_yaml\":\"" + base64_encode(durable) + "\"}", out), 0);
+        } else {
+            CHECK_EQ(core->handle_call("plugin.reconfigure", "{\"config_yaml\":\"" + base64_encode(durable) + "\"}", out), 0);
+        }
+        bool ready = false;
+        for (int step = 0; step < 300; ++step) {
+            if (runtime_request(*core, "after-application", fixture.target_ids[1], "p/a", "m")) { ready = true; break; }
+            Sleep(5);
+        }
+        CHECK(ready);
+        CHECK_EQ(writes.load(), 1); // 已落盘的迁移标记不能重播。
+        core->shutdown();
+    }
+}
+
+struct ManagementCallResult {
+    int status = 0;
+    xctf::JsonValue body;
+    std::string text;
+};
+
+ManagementCallResult management_call(xctf::PluginCore& core, std::string_view method, std::string_view suffix,
+                                      const xctf::JsonValue* body = nullptr) {
+    using namespace xctf;
+    JsonValue request = JsonValue::make_object();
+    request.set("Method", JsonValue::make_string(std::string(method)));
+    request.set("Path", JsonValue::make_string("/v0/management/plugins/xingchi-turn-fold" + std::string(suffix)));
+    JsonValue headers = JsonValue::make_object();
+    JsonValue auth = JsonValue::make_array();
+    auth.as_array().push_back(JsonValue::make_string("Bearer page-key-must-never-leave"));
+    headers.set("Authorization", std::move(auth));
+    request.set("Headers", std::move(headers));
+    if (body) request.set("Body", JsonValue::make_string(base64_encode(json_stringify(*body))));
+    std::string out;
+    CHECK_EQ(core.handle_call("management.handle", json_stringify(request), out), 0);
+    JsonValue envelope;
+    CHECK(json_parse(out, envelope));
+    ManagementCallResult result;
+    const auto* response = envelope.find("result");
+    if (!response || !response->is_object()) { CHECK(false); return result; }
+    int64_t status = 0;
+    const auto* status_value = response->find("StatusCode");
+    CHECK(status_value && status_value->as_int64(status));
+    result.status = static_cast<int>(status);
+    const auto* encoded = response->find("Body");
+    CHECK(encoded && encoded->is_string());
+    if (encoded && encoded->is_string()) CHECK(base64_decode(encoded->as_string(), result.text));
+    CHECK(json_parse(result.text, result.body));
+    return result;
+}
+
+struct ManagementRuntimeFixture {
+    RulesRuntimeFixture original;
+    xctf::JsonValue root;
+    std::mutex remote_mu;
+    std::unique_ptr<xctf::PluginCore> core;
+    int patch_status = 200;
+    bool apply_patch = true;
+    bool confirm = true;
+    std::atomic<int> writes{0};
+    std::atomic<int> leaked_tokens{0};
+    std::atomic<int> transfers{0};
+    std::atomic<bool> startup_unchanged{true};
+    std::string response_instance = "87654321-1234-4234-8234-123456789abc";
+    std::function<void(const xctf::HttpRequest&, std::shared_ptr<xctf::HttpCancelState>)> before_transfer;
+    std::vector<std::string> logs;
+    std::mutex logs_mu;
+
+    explicit ManagementRuntimeFixture(bool with_pending = false) {
+        using namespace xctf;
+        CHECK(parse_yaml_to_json(original.full_yaml, root));
+        if (with_pending) {
+            FoldRule pending;
+            pending.id = "pending-rule";
+            pending.pending_provider = true;
+            pending.legacy_auth_ids = {"legacy-unknown"};
+            original.config.rules.push_back(pending);
+            JsonValue fields;
+            CHECK(json_parse(original.plugin_yaml, fields));
+            fields.set("rules", *plugin_config_write_fields(original.config, "startup-commit").find("rules"));
+            original.plugin_yaml = json_stringify(fields);
+            root.find("plugins")->find("configs")->set("xingchi-turn-fold", fields);
+            fields.set("priority", JsonValue::make_int(0));
+            original.boot->plugin_fingerprint = configuration_fingerprint(fields);
+        }
+        const auto normalized = json_stringify(root);
+        original.boot->config_sha256 = sha256_hex(normalized);
+        original.boot->startup_config_unchanged = [&] { return startup_unchanged.load(); };
+        core = std::make_unique<PluginCore>([&](auto method, auto req, auto& out) {
+            if (method == "host.log") { std::lock_guard<std::mutex> guard(logs_mu); logs.emplace_back(req); }
+            return original.host(method, req, out);
+        }, nullptr, nullptr, original.boot, [&](const HttpRequest& request, auto cancel) {
+            if (before_transfer) before_transfer(request, cancel);
+            LocalHttpResult response;
+            response.ok = true;
+            response.status_code = 200;
+            response.server_id = response_instance;
+            ++transfers;
+            if (request.bearer_token != original.config.management_key) ++leaked_tokens;
+            std::string callback;
+            {
+                std::lock_guard<std::mutex> guard(remote_mu);
+                response.etag = "\"" + sha256_hex(json_stringify(root)) + "\"";
+                if (request.url.find("/server/server-id") != std::string::npos) {
+                    response.body = "{\"server-id\":\"" + response.server_id + "\"}";
+                } else if (request.method == "PATCH") {
+                    ++writes;
+                    CHECK_EQ(request.if_match, response.etag);
+                    JsonValue patch;
+                    CHECK(json_parse(request.body, patch));
+                    CHECK(patch.find("enabled") == nullptr && patch.find("priority") == nullptr);
+                    CHECK(patch.find("management_key") == nullptr);
+                    if (apply_patch) {
+                        auto* node = root.find("plugins")->find("configs")->find("xingchi-turn-fold");
+                        for (const auto& field : patch.as_object()) node->set(field.first, field.second);
+                        callback = json_stringify(*node);
+                    }
+                    response.status_code = patch_status;
+                    response.body = "{}";
+                } else {
+                    CHECK(request.url.find("/v8/management/config.yaml") != std::string::npos);
+                    response.body = json_stringify(root);
+                }
+            }
+            if (confirm && !callback.empty()) {
+                std::string out;
+                CHECK_EQ(core->handle_call("plugin.reconfigure", "{\"config_yaml\":\"" + base64_encode(callback) + "\"}", out), 0);
+            }
+            return response;
+        });
+        std::string out;
+        CHECK_EQ(core->handle_call("plugin.register", original.lifecycle(), out), 0);
+    }
+
+    xctf::JsonValue state_ready() {
+        for (int step = 0; step < 300; ++step) {
+            auto state = management_call(*core, "GET", "/state");
+            if (state.status == 0) return xctf::JsonValue::make_object();
+            const auto* status = state.body.find("directory_status");
+            if (state.status == 200 && status && status->is_string() && status->as_string() == "ready") return std::move(state.body);
+            Sleep(5);
+        }
+        CHECK(false);
+        return xctf::JsonValue::make_object();
+    }
+    ~ManagementRuntimeFixture() { if (core) core->shutdown(); }
+};
+
+void test_review_same_node_disk_rollback_stays_paused() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    ManagementRuntimeFixture fixture;
+    auto state = fixture.state_ready();
+    JsonValue disabled = state.find("rules")->as_array()[0];
+    disabled.set("enabled", JsonValue::make_bool(false));
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("rule", disabled);
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/rules", &update).status, 202);
+    bool applied = false;
+    for (int step = 0; step < 300; ++step) {
+        state = management_call(*fixture.core, "GET", "/state").body;
+        if (state.find("directory_status")->as_string() == "ready" &&
+            state.find("save")->find("status")->as_string() == "applied" &&
+            !state.find("rules")->as_array()[0].find("enabled")->as_bool()) { applied = true; break; }
+        Sleep(5);
+    }
+    CHECK(applied);
+    // 磁盘回到 A，但宿主仍用 B：别名的公开集合不变，实际模型映射互换。
+    for (auto& provider : fixture.original.catalog.providers) if (provider.provider_name == "selected") {
+        for (auto& key : provider.credentials) for (auto& model : key.routing_models) {
+            if (model.name == "m") model.alias = "literal";
+            else if (model.name == "m(high)") model.alias = "a";
+        }
+    }
+    fixture.startup_unchanged.store(false);
+    std::string callback;
+    { std::lock_guard<std::mutex> lock(fixture.remote_mu);
+      callback = json_stringify(*fixture.root.find("plugins")->find("configs")->find("xingchi-turn-fold")); }
+    std::string out;
+    CHECK_EQ(fixture.core->handle_call("plugin.reconfigure", "{\"config_yaml\":\"" + base64_encode(callback) + "\"}", out), 0);
+    CHECK_EQ(management_call(*fixture.core, "POST", "/refresh").status, 200);
+    const auto after = management_call(*fixture.core, "GET", "/state");
+    CHECK_EQ(after.body.find("directory_status")->as_string(), std::string("restart_required"));
+    CHECK(!runtime_request(*fixture.core, "rolled-disk-only", fixture.original.target_ids[0], "p/a", "m"));
+    fixture.core->shutdown();
+}
+
+void test_review_failed_reload_resumes_management_only() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    for (bool locked : {false, true}) {
+        ManagementRuntimeFixture fixture;
+        fixture.state_ready();
+        if (locked) {
+            fixture.response_instance = "87654321-1234-4234-8234-123456789abd";
+            CHECK_EQ(management_call(*fixture.core, "POST", "/refresh").status, 200);
+            CHECK_EQ(management_call(*fixture.core, "GET", "/state").body.find("directory_status")->as_string(), std::string("identity_locked"));
+        }
+        std::string out;
+        CHECK_EQ(fixture.core->handle_call("plugin.quiesce", "{}", out), 0);
+        CHECK_EQ(management_call(*fixture.core, "POST", "/refresh").status, 503);
+        const int before = fixture.transfers.load();
+        CHECK_EQ(fixture.core->handle_call("plugin.reconfigure", fixture.original.lifecycle(), out), 0);
+        CHECK_EQ(management_call(*fixture.core, "POST", "/refresh").status, locked ? 503 : 200);
+        if (locked) CHECK_EQ(fixture.transfers.load(), before);
+        else CHECK(fixture.transfers.load() > before);
+        const auto current = management_call(*fixture.core, "GET", "/state");
+        CHECK_EQ(current.body.find("directory_status")->as_string(), std::string(locked ? "identity_locked" : "restart_required"));
+        CHECK(!runtime_request(*fixture.core, "failed-load-rollback", fixture.original.target_ids[0], "p/a", "m"));
+        fixture.core->shutdown();
+        CHECK_EQ(fixture.core->handle_call("plugin.reconfigure", fixture.original.lifecycle(), out), 0);
+        CHECK_EQ(management_call(*fixture.core, "POST", "/refresh").status, 503);
+    }
+}
+
+void test_review_refresh_must_not_discard_callback() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(12000);
+    ManagementRuntimeFixture fixture;
+    auto state = fixture.state_ready();
+    fixture.confirm = false;
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("trigger_turns", JsonValue::make_int(85));
+    update.set("keep_turns", JsonValue::make_int(30));
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/params", &update).status, 202);
+    std::string callback;
+    { std::lock_guard<std::mutex> lock(fixture.remote_mu); callback = json_stringify(*fixture.root.find("plugins")->find("configs")->find("xingchi-turn-fold")); }
+    std::promise<void> first_read, callback_entered, second_refresh_entered, release_read, release_callback;
+    auto read_started = first_read.get_future();
+    auto callback_started = callback_entered.get_future();
+    auto second_started = second_refresh_entered.get_future();
+    auto read_release = release_read.get_future().share();
+    auto callback_release = release_callback.get_future().share();
+    std::atomic<bool> stall_first{true};
+    std::atomic<int> cancellations{0};
+    fixture.before_transfer = [&](const HttpRequest& req, auto cancel) {
+        if (req.url.find("config.yaml") == std::string::npos || !stall_first.exchange(false)) return;
+        cancel->set_on_cancel_hook([&] {
+            const int n = cancellations.fetch_add(1);
+            if (n == 0) {
+                callback_entered.set_value();
+                CHECK(callback_release.wait_for(std::chrono::seconds(4)) == std::future_status::ready);
+            } else if (n == 1) second_refresh_entered.set_value();
+        });
+        first_read.set_value();
+        CHECK(read_release.wait_for(std::chrono::seconds(4)) == std::future_status::ready);
+    };
+    auto refreshing = std::async(std::launch::async, [&] { return management_call(*fixture.core, "POST", "/refresh").status; });
+    CHECK(read_started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto applying = std::async(std::launch::async, [&] {
+        std::string out;
+        return fixture.core->handle_call("plugin.reconfigure", "{\"config_yaml\":\"" + base64_encode(callback) + "\"}", out);
+    });
+    CHECK(callback_started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto another_refresh = std::async(std::launch::async, [&] { return management_call(*fixture.core, "POST", "/refresh").status; });
+    CHECK(second_started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    release_callback.set_value();
+    CHECK_EQ(applying.get(), 0);
+    release_read.set_value();
+    CHECK_EQ(refreshing.get(), 200);
+    CHECK_EQ(another_refresh.get(), 200);
+    bool applied = false;
+    for (int step = 0; step < 200; ++step) {
+        const auto current = management_call(*fixture.core, "GET", "/state");
+        int64_t trigger = 0;
+        if (current.body.find("params")->find("trigger_turns")->as_int64(trigger) && trigger == 85 &&
+            current.body.find("save")->find("status")->as_string() == "applied" &&
+            current.body.find("directory_status")->as_string() == "ready") { applied = true; break; }
+        Sleep(5);
+    }
+    CHECK(applied);
+    fixture.core->shutdown();
+}
+
+void test_review_excluded_model_status_matches_runtime() {
+    using namespace xctf;
+    const auto parse = [](bool second_key) {
+        const std::string yaml = "api-keys:\n  codex:\n    - name: excluded\n      base-url: https://codex.test/v1\n"
+            "      models: [{name: m, alias: a}]\n      excluded-models: [a]\n      keys:\n        - api-key: synthetic\n" +
+            std::string(second_key ? "        - api-key: available\n          excluded-models: []\n" : "");
+        ProviderCatalog catalog;
+        CHECK(extract_provider_catalog(yaml, catalog));
+        return catalog;
+    };
+    for (bool second_key : {false, true}) {
+        const auto catalog = parse(second_key);
+        PluginConfig config;
+        config.config_version = 2; config.rules_migrated = true;
+        FoldRule rule; rule.id = "excluded"; rule.provider_key = catalog.providers[0].provider_key;
+        rule.models = {"m"}; rule.enabled = true; config.rules = {rule};
+        const auto view = management_state(config, catalog, "r", "ready", {});
+        const auto& status = view.find("rules")->as_array()[0];
+        CHECK_EQ(status.find("status")->as_string(), std::string(second_key ? "active" : "invalid_models"));
+        int64_t effective = -1;
+        CHECK(status.find("effective_model_count")->as_int64(effective));
+        CHECK_EQ(effective, second_key ? int64_t(1) : int64_t(0));
+        CHECK_EQ(status.find("invalid_models")->as_array().size(), second_key ? size_t(0) : size_t(1));
+        const auto& model = view.find("providers")->as_array()[0].find("models")->as_array()[0];
+        CHECK(model.find("available") && model.find("available")->is_bool());
+        if (model.find("available")) CHECK_EQ(model.find("available")->as_bool(), second_key);
+        const auto snapshot = build_runtime_match_snapshot(config, catalog);
+        size_t matching = 0;
+        for (const auto& key : snapshot->credentials) matching += key.second.selected_models.count("m");
+        CHECK_EQ(matching, second_key ? size_t(1) : size_t(0));
+    }
+}
+
+void test_review_identity_lock_survives_core_reload() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(9000);
+    RulesRuntimeFixture fixture;
+    std::string persistent_lock;
+    fixture.boot->save_identity_lock = [&](std::string_view digest) { persistent_lock.assign(digest); return true; };
+    std::atomic<int> requests{0};
+    const auto transfer = [&](const HttpRequest& request, auto cancel) {
+        ++requests;
+        auto response = fixture.get(request.url, {}, cancel);
+        response.server_id = "87654321-1234-4234-8234-123456789abd";
+        if (request.url.find("/server/server-id") != std::string::npos)
+            response.body = "{\"server-id\":\"" + response.server_id + "\"}";
+        return response;
+    };
+    auto make_core = [&](std::shared_ptr<HostBootContext> boot) {
+        return std::make_unique<PluginCore>([&](auto method, auto req, auto& out) { return fixture.host(method, req, out); },
+            nullptr, nullptr, boot, transfer);
+    };
+    auto core = make_core(fixture.boot);
+    std::string out;
+    core->handle_call("plugin.register", fixture.lifecycle(), out);
+    for (int step = 0; step < 100; ++step) {
+        if (management_call(*core, "GET", "/state").body.find("directory_status")->as_string() == "identity_locked") break;
+        Sleep(5);
+    }
+    CHECK_EQ(management_call(*core, "GET", "/state").body.find("directory_status")->as_string(), std::string("identity_locked"));
+    core->shutdown();
+    const int locked_requests = requests.load();
+    CHECK(!persistent_lock.empty());
+    CHECK(persistent_lock.find(fixture.config.management_key) == std::string::npos);
+    auto same_process = std::make_shared<HostBootContext>(*fixture.boot);
+    same_process->previous_process_marker = "4100:100:restart";
+    same_process->previous_identity_lock = persistent_lock;
+    core = make_core(same_process);
+    core->handle_call("plugin.register", fixture.lifecycle(), out);
+    CHECK_EQ(management_call(*core, "POST", "/refresh").status, 503);
+    CHECK_EQ(requests.load(), locked_requests);
+    JsonValue corrected;
+    CHECK(json_parse(fixture.plugin_yaml, corrected));
+    corrected.set("management_server_id", JsonValue::make_string("87654321-1234-4234-8234-123456789abd"));
+    core->handle_call("plugin.reconfigure", "{\"config_yaml\":\"" + base64_encode(json_stringify(corrected)) + "\"}", out);
+    for (int step = 0; step < 100 && requests.load() == locked_requests; ++step) Sleep(5);
+    CHECK(requests.load() > locked_requests);
+    core->shutdown();
+}
+
+void test_review_identity_lock_handover_inflight() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    for (bool body_only : {false, true}) {
+    RulesRuntimeFixture fixture;
+    std::mutex slot_mu;
+    std::string identity_slot;
+    fixture.boot->save_identity_lock = [&](std::string_view digest) {
+        std::lock_guard<std::mutex> lock(slot_mu); identity_slot.assign(digest); return true;
+    };
+    fixture.boot->read_identity_lock = [&] {
+        std::lock_guard<std::mutex> lock(slot_mu); return identity_slot;
+    };
+    std::promise<void> entered, release;
+    auto started = entered.get_future();
+    auto released = release.get_future().share();
+    std::atomic<int> network{0};
+    std::atomic<bool> cancel_seen{false};
+    const auto transfer = [&](const HttpRequest& req, auto cancel) {
+        const int attempt = network.fetch_add(1);
+        if (attempt == 0) {
+            cancel->set_on_cancel_hook([&] { cancel_seen.store(true); });
+            entered.set_value();
+            CHECK(released.wait_for(std::chrono::seconds(4)) == std::future_status::ready);
+        }
+        auto result = fixture.get(req.url, {}, cancel);
+        if (!body_only) result.server_id = "87654321-1234-4234-8234-123456789abd";
+        result.body = "{\"server-id\":\"87654321-1234-4234-8234-123456789abd\"}";
+        return result;
+    };
+    PluginCore old_core(nullptr, nullptr, nullptr, fixture.boot, transfer);
+    std::string out;
+    old_core.handle_call("plugin.register", fixture.lifecycle(), out);
+    CHECK(started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto retiring = std::async(std::launch::async, [&] {
+        std::string ignored;
+        return old_core.handle_call("plugin.quiesce", "{}", ignored);
+    });
+    // 交接必须等旧请求结清；新核心即使提前取到空快照，也要在鉴权前重读锁。
+    CHECK(retiring.wait_for(std::chrono::milliseconds(120)) == std::future_status::timeout);
+    auto fresh_boot = std::make_shared<HostBootContext>(*fixture.boot);
+    fresh_boot->previous_process_marker = "4100:100:restart";
+    { std::lock_guard<std::mutex> lock(slot_mu); fresh_boot->previous_identity_lock = identity_slot; }
+    PluginCore replacement(nullptr, nullptr, nullptr, fresh_boot, transfer);
+    release.set_value();
+    CHECK_EQ(retiring.get(), 0);
+    CHECK(cancel_seen.load());
+    { std::lock_guard<std::mutex> lock(slot_mu); CHECK(!identity_slot.empty()); }
+    replacement.handle_call("plugin.register", fixture.lifecycle(), out);
+    CHECK_EQ(management_call(replacement, "POST", "/refresh").status, 503);
+    CHECK_EQ(management_call(replacement, "GET", "/state").body.find("directory_status")->as_string(), std::string("identity_locked"));
+    CHECK_EQ(network.load(), 1);
+    replacement.shutdown();
+    old_core.shutdown();
+    }
+}
+
+void test_review_scalar_suffix_alias_identity() {
+    using namespace xctf;
+    ProviderCredential key;
+    key.auth_id = "codex:apikey:synthetic";
+    key.routing_models = {{"m(high)", "a(low)"}, {"m", "a"}};
+    std::string resolved;
+    const bool identified = resolve_selected_model(key, "a(high)", "m(high)", resolved);
+    CHECK(!identified || resolved == "m(high)"); // 未选m(high)时不得认成已选m。
+    CHECK(resolve_selected_model(key, "a(low)", "m(high)", resolved));
+    CHECK_EQ(resolved, std::string("m(high)"));
+}
+
+void test_review_save_candidate_replaced() {
+    using namespace xctf;
+    SyntheticManagementHost remote;
+    HostConfigClient client([&](const auto& req, auto cancel) { return remote.request(req, cancel); });
+    client.configure(remote.connection());
+    auto cancel = std::make_shared<HttpCancelState>();
+    const auto before = client.read(cancel);
+    PluginConfig next;
+    next.config_version = 2;
+    next.rules_migrated = true;
+    next.trigger_turns = 80;
+    next.keep_turns = 30;
+    const auto saved = client.persist(next, before.snapshot.revision, cancel);
+    CHECK(saved.outcome == SaveOutcome::WrittenPending);
+    remote.plugin.set("trigger_turns", JsonValue::make_int(90)); // 保留旧commit而替换内容。
+    ++remote.revision;
+    CHECK(client.read(cancel).ok);
+    CHECK(!client.confirm_applied(saved.commit_id, before.snapshot.catalog_fingerprint));
+    CHECK(client.save_state().outcome != SaveOutcome::Applied);
+}
+
+void test_review_invalid_callback_pauses() {
+    using namespace xctf;
+    ManagementRuntimeFixture fixture;
+    fixture.state_ready();
+    CHECK(runtime_request(*fixture.core, "valid-before", fixture.original.target_ids[0], "p/a", "m"));
+    JsonValue invalid;
+    CHECK(json_parse(fixture.original.plugin_yaml, invalid));
+    invalid.set("trigger_turns", JsonValue::make_int(4));
+    invalid.set("keep_turns", JsonValue::make_int(4));
+    std::string ignored;
+    CHECK_EQ(fixture.core->handle_call("plugin.reconfigure", "{\"config_yaml\":\"" + base64_encode(json_stringify(invalid)) + "\"}", ignored), 0);
+    CHECK(!runtime_request(*fixture.core, "invalid-after", fixture.original.target_ids[0], "p/a", "m"));
+    CHECK(management_call(*fixture.core, "GET", "/state").body.find("directory_status")->as_string() != "ready");
+}
+
+void test_review_excluded_unselected_provider() {
+    using namespace xctf;
+    RulesRuntimeFixture fixture;
+    // 真实运行模型表是宿主对excluded-models过滤后的结果，不能直接镜像目录。
+    const std::string yaml = fixture.full_yaml + "\n";
+    JsonValue root;
+    CHECK(parse_yaml_to_json(yaml, root));
+    JsonValue group;
+    CHECK(json_parse(R"({"name":"excluded-other","base-url":"https://codex.test/v1","keys":[{"api-key":"synthetic-excluded"}],"models":[{"name":"hidden","alias":"omit-a"}],"excluded-models":["omit-*"]})", group));
+    JsonValue groups = JsonValue::make_array(); groups.as_array().push_back(group);
+    root.find("api-keys")->set("codex", std::move(groups));
+    fixture.full_yaml = json_stringify(root);
+    CHECK(extract_provider_catalog(fixture.full_yaml, fixture.catalog));
+    fixture.boot->config_sha256 = sha256_hex(fixture.full_yaml);
+    PluginCore core([&](auto method, auto req, auto& out) {
+        const bool ok = fixture.host(method, req, out);
+        if (method == "host.auth.models") {
+            JsonValue response;
+            CHECK(json_parse(out, response));
+            for (auto& row : response.find("result")->find("credentials")->as_array()) {
+                if (row.find("provider")->as_string() == "codex") row.set("models", JsonValue::make_array());
+            }
+            out = json_stringify(response);
+        }
+        return ok;
+    }, nullptr, [&](auto url, auto token, auto cancel) { return fixture.get(url, token, cancel); }, fixture.boot);
+    std::string out; core.handle_call("plugin.register", fixture.lifecycle(), out);
+    bool folded = false;
+    for (int step = 0; step < 100 && !folded; ++step) { folded = runtime_request(core, "unrelated", fixture.target_ids[0], "p/a", "m"); Sleep(5); }
+    CHECK(folded);
+}
+
+void test_review_instance_failure_pauses_all_entries() {
+    using namespace xctf;
+    {
+        SyntheticManagementHost remote;
+        HostConfigClient client([&](const auto& req, auto cancel) {
+            auto result = remote.request(req, cancel);
+            result.server_id = "87654321-1234-4234-8234-123456789abd";
+            result.ok = false; // 已读到头，正文截断。
+            return result;
+        });
+        client.configure(remote.connection());
+        CHECK(!client.read(std::make_shared<HttpCancelState>()).ok);
+        CHECK(!client.enabled());
+        const int calls = remote.requests;
+        CHECK(!client.read(std::make_shared<HttpCancelState>()).ok);
+        CHECK_EQ(remote.requests, calls);
+    }
+    ManagementRuntimeFixture fixture;
+    auto state = fixture.state_ready();
+    fixture.response_instance = "87654321-1234-4234-8234-123456789abd";
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("trigger_turns", JsonValue::make_int(85));
+    update.set("keep_turns", JsonValue::make_int(30));
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/params", &update).status, 502);
+    CHECK(!runtime_request(*fixture.core, "wrong-target-after-save", fixture.original.target_ids[0], "p/a", "m"));
+}
+
+void test_review_ambiguous_rule_can_disable() {
+    using namespace xctf;
+    ManagementRuntimeFixture fixture;
+    fixture.state_ready();
+    JsonValue root;
+    { std::lock_guard<std::mutex> lock(fixture.remote_mu); root = fixture.root; }
+    auto* groups = root.find("api-keys")->find("openai-compatibility");
+    JsonValue duplicate = groups->as_array()[0];
+    groups->as_array().push_back(duplicate);
+    RulesRuntimeFixture boot_fixture;
+    boot_fixture.full_yaml = json_stringify(root);
+    CHECK(extract_provider_catalog(boot_fixture.full_yaml, boot_fixture.catalog));
+    boot_fixture.boot->config_sha256 = sha256_hex(boot_fixture.full_yaml);
+    auto core = std::make_unique<PluginCore>([&](auto method, auto req, auto& out) { return boot_fixture.host(method, req, out); },
+        nullptr, nullptr, boot_fixture.boot, [&](const HttpRequest& req, auto) {
+            auto result = boot_fixture.get(req.url, {}, nullptr);
+            if (req.method == "PATCH") {
+                JsonValue patch; CHECK(json_parse(req.body, patch));
+                auto* node = root.find("plugins")->find("configs")->find("xingchi-turn-fold");
+                for (const auto& field : patch.as_object()) node->set(field.first, field.second);
+                result.body = "{}";
+            }
+            return result;
+        });
+    std::string out; core->handle_call("plugin.register", boot_fixture.lifecycle(), out);
+    JsonValue state;
+    for (int step = 0; step < 100; ++step) {
+        state = std::move(management_call(*core, "GET", "/state").body);
+        if (state.find("revision") && !state.find("revision")->as_string().empty()) break;
+        Sleep(5);
+    }
+    CHECK(state.find("rules") && !state.find("rules")->as_array().empty());
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    JsonValue rule = state.find("rules")->as_array()[0];
+    rule.set("enabled", JsonValue::make_bool(false));
+    update.set("rule", rule);
+    const auto disabled = management_call(*core, "PUT", "/rules", &update);
+    CHECK(disabled.status == 200 || disabled.status == 202);
+}
+
+void test_review_recovery_readback_shutdown() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(8000);
+    RulesRuntimeFixture fixture;
+    JsonValue root; CHECK(parse_yaml_to_json(fixture.full_yaml, root));
+    auto* node = root.find("plugins")->find("configs")->find("xingchi-turn-fold");
+    node->set("config_version", JsonValue::make_int(1));
+    node->set("rules_migrated", JsonValue::make_bool(false));
+    node->set("rules", JsonValue::make_array());
+    node->set("target_name_prefix", JsonValue::make_string("selected"));
+    fixture.plugin_yaml = json_stringify(*node);
+    fixture.full_yaml = json_stringify(root);
+    fixture.boot->config_sha256 = sha256_hex(fixture.full_yaml);
+    JsonValue defaults = *node; defaults.set("priority", JsonValue::make_int(0));
+    fixture.boot->plugin_fingerprint = configuration_fingerprint(defaults);
+    std::atomic<bool> patch{false}, recovery{false}, canceled{false};
+    PluginCore core([&](auto method, auto req, auto& out) { return fixture.host(method, req, out); }, nullptr, nullptr, fixture.boot,
+        [&](const HttpRequest& req, auto cancel) {
+            if (req.method == "PATCH") { patch.store(true); LocalHttpResult r; r.ok=true; r.status_code=500; r.server_id=fixture.config.management_server_id; return r; }
+            if (patch.load() && req.url.find("config.yaml") != std::string::npos) {
+                recovery.store(true);
+                for (int step = 0; step < 300 && !cancel->is_cancelled(); ++step) Sleep(5);
+                canceled.store(cancel->is_cancelled());
+                LocalHttpResult r; r.cancelled = canceled.load(); return r;
+            }
+            return fixture.get(req.url, {}, cancel);
+        });
+    std::string out; core.handle_call("plugin.register", fixture.lifecycle(), out);
+    for (int step = 0; step < 300 && !recovery.load(); ++step) Sleep(5);
+    CHECK(recovery.load());
+    const auto start = std::chrono::steady_clock::now(); core.shutdown();
+    CHECK(canceled.load());
+    CHECK(std::chrono::steady_clock::now()-start < std::chrono::milliseconds(800));
+}
+
+void test_review_fill_instance_after_cold_start() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    for (bool change_provider : {false, true}) {
+        RulesRuntimeFixture fixture;
+        JsonValue root; CHECK(parse_yaml_to_json(fixture.full_yaml, root));
+        auto* node = root.find("plugins")->find("configs")->find("xingchi-turn-fold");
+        node->set("config_version", JsonValue::make_int(1));
+        node->set("rules_migrated", JsonValue::make_bool(false));
+        node->set("rules", JsonValue::make_array());
+        node->set("target_name_prefix", JsonValue::make_string("selected"));
+        const auto observation = [&](const HttpRequest& req, auto cancel) {
+            auto result = fixture.get(req.url, {}, cancel);
+            if (req.url.find("config.yaml") != std::string::npos) { result.body=json_stringify(root); result.etag="\""+sha256_hex(result.body)+"\""; }
+            return result;
+        };
+        HostConfigClient probe(observation); probe.configure(fixture.config);
+        const auto before = probe.read(std::make_shared<HttpCancelState>()); CHECK(before.ok);
+        fixture.boot->startup_catalog_fingerprint = before.snapshot.catalog_fingerprint;
+        JsonValue settings = *node;
+        auto& fields = settings.as_object();
+        fields.erase(std::remove_if(fields.begin(),fields.end(),[](const auto& f) { return f.first=="management_url"||f.first=="management_key"||f.first=="management_server_id"; }),fields.end());
+        settings.set("priority",JsonValue::make_int(0));
+        fixture.boot->startup_settings_fingerprint=configuration_fingerprint(settings);
+        node->set("management_server_id",JsonValue::make_string(""));
+        const auto old_yaml=json_stringify(*node);
+        fixture.boot->config_sha256=sha256_hex(json_stringify(root));
+        JsonValue defaults=*node; defaults.set("priority",JsonValue::make_int(0));
+        fixture.boot->plugin_fingerprint=configuration_fingerprint(defaults);
+        std::atomic<int> reads{0},writes{0};
+        PluginCore core([&](auto method,auto req,auto& out) { return fixture.host(method,req,out); },nullptr,nullptr,fixture.boot,
+            [&](const HttpRequest& req,auto cancel) {
+                ++reads;
+                if(req.method=="PATCH") { ++writes; LocalHttpResult r; r.ok=true;r.status_code=500;r.server_id=fixture.config.management_server_id;return r; }
+                return observation(req,cancel);
+            });
+        std::string out;core.handle_call("plugin.register","{\"config_yaml\":\""+base64_encode(old_yaml)+"\"}",out);
+        CHECK_EQ(reads.load(),0);
+        node->set("management_server_id",JsonValue::make_string(fixture.config.management_server_id));
+        root.set("config-version", JsonValue::make_int(8)); // 宿主首次v8保存仅新增格式标记。
+        if(change_provider)root.find("api-keys")->find("openai-compatibility")->as_array()[0].set("models",JsonValue::make_array());
+        core.handle_call("plugin.reconfigure","{\"config_yaml\":\""+base64_encode(json_stringify(*node))+"\"}",out);
+        for(int step=0;step<150 && writes.load()==0;++step)Sleep(5);
+        CHECK_EQ(writes.load(),change_provider?0:1);
+        core.shutdown();
+    }
+}
+
+void test_panel_html_contract() {
+    using namespace xctf;
+    PluginCore core(nullptr, nullptr);
+    std::string out;
+    CHECK_EQ(core.handle_call("management.handle", R"({"Method":"GET","Path":"/v0/resource/plugins/xingchi-turn-fold/open"})", out), 0);
+    JsonValue envelope;
+    CHECK(json_parse(out, envelope));
+    const auto* response = envelope.find("result");
+    CHECK(response && response->is_object());
+    if (!response) return;
+    int64_t status = 0;
+    CHECK(response->find("StatusCode") && response->find("StatusCode")->as_int64(status));
+    CHECK_EQ(status, int64_t(200));
+    const auto* headers = response->find("Headers");
+    CHECK(headers && headers->find("Content-Type") && headers->find("Cache-Control"));
+    if (headers && headers->find("Content-Type")) CHECK_EQ(headers->find("Content-Type")->as_array()[0].as_string(), std::string("text/html; charset=utf-8"));
+    if (headers && headers->find("Cache-Control")) CHECK_EQ(headers->find("Cache-Control")->as_array()[0].as_string(), std::string("no-store"));
+    std::string html;
+    const auto* body = response->find("Body");
+    CHECK(body && body->is_string() && base64_decode(body->as_string(), html));
+    for (const char* label : {u8"历史折叠",u8"添加规则",u8"刷新供应商",u8"编辑",u8"删除",u8"保存",u8"取消",u8"触发轮数",u8"保留轮数",u8"保存参数",u8"待选择供应商",u8"待选择模型",u8"供应商已失效",u8"模型已失效"})
+        check(html.find(label) != std::string::npos, "panel response must contain specified control", __FILE__, __LINE__, label);
+    CHECK(html.find("localStorage") == std::string::npos);
+    CHECK(html.find("sessionStorage") == std::string::npos);
+    CHECK(html.find("<script src=") == std::string::npos);
+    CHECK(html.find("keydown") == std::string::npos);
+}
+
+void test_management_routes_and_redaction() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(12000);
+    ManagementRuntimeFixture fixture;
+    std::string out;
+    CHECK_EQ(fixture.core->handle_call("management.register", "{}", out), 0);
+    JsonValue envelope;
+    CHECK(json_parse(out, envelope));
+    const auto* result = envelope.find("result");
+    CHECK(result && result->find("Routes") && result->find("Routes")->as_array().size() == 6);
+    CHECK(result && result->find("Resources"));
+    if (result && result->find("Resources")) {
+        const auto& resources = result->find("Resources")->as_array();
+        CHECK_EQ(resources.size(), size_t(1));
+        if (!resources.empty()) CHECK_EQ(resources[0].find("Menu")->as_string(), std::string(u8"历史折叠"));
+    }
+    auto state = fixture.state_ready();
+    CHECK(state.find("revision") && state.find("params") && state.find("rules") && state.find("providers"));
+    if (!state.find("revision") || !state.find("rules") || state.find("rules")->as_array().empty()) return;
+    const auto text = json_stringify(state);
+    CHECK(text.find("synthetic-runtime-admin") == std::string::npos);
+    CHECK(text.find("management_key") == std::string::npos);
+    CHECK(text.find("page-key-must-never-leave") == std::string::npos);
+    CHECK(text.find(fixture.original.config.management_server_id) == std::string::npos);
+    auto unknown = management_call(*fixture.core, "GET", "/unknown");
+    CHECK_EQ(unknown.status, 404);
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    JsonValue rule = state.find("rules")->as_array()[0];
+    rule.set("models", JsonValue::make_array());
+    rule.set("enabled", JsonValue::make_bool(true));
+    update.set("rule", std::move(rule));
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/rules", &update).status, 400);
+    CHECK_EQ(fixture.writes.load(), 0);
+    CHECK_EQ(fixture.leaked_tokens.load(), 0);
+}
+
+void test_management_pending_repair_and_refresh_lock() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(15000);
+    ManagementRuntimeFixture fixture(true);
+    auto state = fixture.state_ready();
+    CHECK_EQ(state.find("rules")->as_array().size(), size_t(2));
+    if (state.find("rules")->as_array().size() != 2) return;
+    JsonValue rule = state.find("rules")->as_array()[1];
+    CHECK(rule.find("pending_provider")->as_bool());
+    rule.set("provider_key", *state.find("rules")->as_array()[0].find("provider_key"));
+    JsonValue models = JsonValue::make_array();
+    models.as_array().push_back(JsonValue::make_string("m"));
+    rule.set("models", std::move(models));
+    rule.set("enabled", JsonValue::make_bool(true));
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("rule", rule);
+    const auto saved = management_call(*fixture.core, "PUT", "/rules", &update);
+    CHECK(saved.status == 200 || saved.status == 202);
+    state = fixture.state_ready();
+    const auto& repaired = state.find("rules")->as_array()[1];
+    CHECK(!repaired.find("pending_provider")->as_bool());
+    CHECK(repaired.find("legacy_auth_ids")->as_array().empty());
+    CHECK(repaired.find("enabled")->as_bool());
+    // 手动刷新也必须经过实例冻结门禁，不能用按钮重试错实例。
+    fixture.response_instance = "87654321-1234-4234-8234-123456789abd";
+    management_call(*fixture.core, "POST", "/refresh");
+    const int before = fixture.transfers.load();
+    const auto locked = management_call(*fixture.core, "POST", "/refresh");
+    CHECK_EQ(locked.status, 503);
+    CHECK_EQ(fixture.transfers.load(), before);
+    CHECK(!runtime_request(*fixture.core, "identity-failed", fixture.original.target_ids[0], "p/a", "m"));
+}
+
+void test_management_crud_and_concurrency() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);
+    ManagementRuntimeFixture fixture;
+    auto state = fixture.state_ready();
+    CHECK(state.find("revision") && state.find("rules") && state.find("params"));
+    if (!state.find("revision") || !state.find("rules") || !state.find("params")) return;
+    JsonValue update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("trigger_turns", JsonValue::make_int(85));
+    update.set("keep_turns", JsonValue::make_int(30));
+    auto saved = management_call(*fixture.core, "PUT", "/params", &update);
+    CHECK(saved.status == 200 || saved.status == 202);
+    state = fixture.state_ready();
+    int64_t trigger = 0;
+    CHECK(state.find("params")->find("trigger_turns")->as_int64(trigger));
+    CHECK_EQ(trigger, int64_t(85));
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/params", &update).status, 409); // 陈旧页面。
+    update.set("revision", *state.find("revision"));
+    update.set("trigger_turns", JsonValue::make_number_raw("1.5"));
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/params", &update).status, 400);
+    JsonValue rule = state.find("rules")->as_array()[0];
+    rule.set("enabled", JsonValue::make_bool(false));
+    update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("rule", rule);
+    saved = management_call(*fixture.core, "PUT", "/rules", &update);
+    CHECK(saved.status == 200 || saved.status == 202);
+    state = fixture.state_ready();
+    CHECK_EQ(state.find("rules")->as_array()[0].find("runtime_status")->as_string(), std::string("disabled"));
+    CHECK(!runtime_request(*fixture.core, "off", fixture.original.target_ids[0], "p/a", "m"));
+    update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("id", *rule.find("id"));
+    CHECK(management_call(*fixture.core, "DELETE", "/rules", &update).status < 300);
+    state = fixture.state_ready();
+    CHECK(state.find("rules")->as_array().empty());
+    rule.set("id", JsonValue::make_string(""));
+    rule.set("models", [] { auto array = JsonValue::make_array(); array.as_array().push_back(JsonValue::make_string("m")); return array; }());
+    rule.set("enabled", JsonValue::make_bool(true));
+    update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("rule", rule);
+    CHECK(management_call(*fixture.core, "POST", "/rules", &update).status < 300);
+    state = fixture.state_ready();
+    CHECK_EQ(state.find("rules")->as_array().size(), size_t(1));
+    CHECK(state.find("rules")->as_array()[0].find("id")->as_string() != "selected-rule");
+    fixture.apply_patch = false;
+    fixture.patch_status = 412;
+    update = JsonValue::make_object();
+    update.set("revision", *state.find("revision"));
+    update.set("trigger_turns", JsonValue::make_int(90));
+    update.set("keep_turns", JsonValue::make_int(40));
+    CHECK_EQ(management_call(*fixture.core, "PUT", "/params", &update).status, 409);
+    const auto after = management_call(*fixture.core, "GET", "/state");
+    CHECK(after.body.find("params")->find("trigger_turns")->as_int64(trigger));
+    CHECK_EQ(trigger, int64_t(85));
+    std::vector<std::future<int>> reads;
+    for (int i = 0; i < 6; ++i) reads.push_back(std::async(std::launch::async, [&] { return management_call(*fixture.core, "GET", "/state").status; }));
+    for (auto& read : reads) CHECK_EQ(read.get(), 200);
+    CHECK_EQ(fixture.leaked_tokens.load(), 0);
+    for (const auto& log : fixture.logs) CHECK(log.find("synthetic-runtime-admin") == std::string::npos);
+}
+
+void test_runtime_provider_model_dual_match() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    RulesRuntimeFixture fixture;
+    CHECK_EQ(fixture.target_ids.size(), size_t(2));
+    int forbidden_host_calls = 0;
+    PluginCore core([&](std::string_view method, std::string_view req, std::string& out) {
+        if (method == "host.auth.get_runtime") ++forbidden_host_calls;
+        return fixture.host(method, req, out);
+    }, nullptr, [&](auto url, auto token, auto cancel) { return fixture.get(url, token, cancel); }, fixture.boot);
+    std::string out;
+    CHECK_EQ(core.handle_call("plugin.register", fixture.lifecycle(), out), 0);
+    bool ready = false;
+    for (int step = 0; step < 200; ++step) {
+        if (runtime_request(core, "startup", fixture.target_ids[0], "p/a", "m")) { ready = true; break; }
+        Sleep(5);
+    }
+    CHECK(ready);
+    CHECK(runtime_request(core, "second-key", fixture.target_ids[1], "p/a(high)", "m(high)"));
+    CHECK(!runtime_request(core, "unselected-pool", fixture.target_ids[0], "p/a", "n"));
+    CHECK(!runtime_request(core, "other-provider", fixture.other_id, "o/a", "m"));
+    CHECK(!runtime_request(core, "unselected-literal", fixture.target_ids[0], "p/literal", "m(high)"));
+    CHECK(!runtime_request(core, "missing-actual", fixture.target_ids[0], "p/a", ""));
+    CHECK(!runtime_request(core, "no-before", fixture.target_ids[0], "p/a", "m", false));
+    CHECK_EQ(forbidden_host_calls, 0);
+}
+
+void test_runtime_snapshot_invalidation() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    RulesRuntimeFixture fixture;
+    std::atomic<bool> stalled{false}, release{false};
+    std::atomic<bool> stall_next{false};
+    PluginCore core([&](auto method, auto req, auto& out) { return fixture.host(method, req, out); }, nullptr, [&](auto url, auto token, auto cancel) {
+        if (stall_next.load()) {
+            stalled.store(true);
+            for (int step = 0; step < 500 && !release.load() && !cancel->is_cancelled(); ++step) Sleep(5);
+            LocalHttpResult failure;
+            failure.ok = true;
+            failure.status_code = 500;
+            failure.server_id = fixture.config.management_server_id;
+            return failure;
+        }
+        return fixture.get(url, token, cancel);
+    }, fixture.boot);
+    std::string out;
+    CHECK_EQ(core.handle_call("plugin.register", fixture.lifecycle(), out), 0);
+    bool ready = false;
+    for (int step = 0; step < 200; ++step) {
+        if (runtime_request(core, "before-change", fixture.target_ids[0], "p/a", "m")) { ready = true; break; }
+        Sleep(5);
+    }
+    CHECK(ready);
+    stall_next.store(true);
+    CHECK_EQ(core.handle_call("plugin.reconfigure", fixture.lifecycle(), out), 0);
+    for (int step = 0; step < 200 && !stalled.load(); ++step) Sleep(5);
+    CHECK(stalled.load());
+    CHECK(!runtime_request(core, "during-refresh", fixture.target_ids[0], "p/a", "m"));
+    release.store(true);
+    CHECK(!runtime_request(core, "refresh-failed", fixture.target_ids[0], "p/a", "m"));
+    stall_next.store(false);
+    CHECK_EQ(management_call(core, "POST", "/refresh").status, 200);
+    bool recovered = false;
+    for (int step = 0; step < 200; ++step) {
+        if (runtime_request(core, "unchanged-callback-recovered", fixture.target_ids[0], "p/a", "m")) { recovered = true; break; }
+        Sleep(5);
+    }
+    CHECK(recovered); // 重复相同回调且完整目录未变，刷新核对通过后恢复。
+    core.shutdown();
+}
+
+void test_route_context_lifecycle() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(10000);
+    RulesRuntimeFixture fixture;
+    PluginCore core([&](auto method, auto req, auto& out) { return fixture.host(method, req, out); }, nullptr, [&](auto url, auto token, auto cancel) { return fixture.get(url, token, cancel); }, fixture.boot);
+    std::string out;
+    CHECK_EQ(core.handle_call("plugin.register", fixture.lifecycle(), out), 0);
+    bool ready = false;
+    for (int step = 0; step < 200; ++step) {
+        if (runtime_request(core, "warm", fixture.target_ids[0], "p/a", "m")) { ready = true; break; }
+        Sleep(5);
+    }
+    CHECK(ready);
+    for (const char* outcome : {"success", "error", "canceled"}) {
+        CHECK(runtime_request(core, outcome, fixture.target_ids[0], "p/a", "m"));
+        CHECK(runtime_request(core, outcome, fixture.target_ids[1], "p/a", "m", false));
+        const auto completed = std::string("{\"RequestID\":\"") + outcome + "\",\"Outcome\":\"" + outcome + "\"}";
+        CHECK_EQ(core.handle_call("request.complete", completed, out), 0);
+        CHECK_EQ(core.handle_call("request.complete", completed, out), 0);
+        CHECK(!runtime_request(core, outcome, fixture.target_ids[0], "p/a", "m", false));
+    }
+    CHECK(!runtime_request(core, "inconsistent-suffix", fixture.target_ids[0], "p/a", "m(high)"));
+    std::vector<std::future<bool>> calls;
+    for (int i = 0; i < 8; ++i) calls.push_back(std::async(std::launch::async, [&, i] {
+        const std::string id = "parallel-" + std::to_string(i);
+        const bool expected = (i % 2) == 0;
+        const bool folded = runtime_request(core, id, fixture.target_ids[0], expected ? "p/a(high)" : "p/literal", "m(high)");
+        std::string ignored;
+        core.handle_call("request.complete", "{\"RequestID\":\"" + id + "\"}", ignored);
+        return folded == expected;
+    }));
+    for (size_t i = 0; i < calls.size(); ++i) {
+        check(calls[i].get(), "concurrent route must match its own requested model", __FILE__, __LINE__,
+              "parallel-" + std::to_string(i));
+    }
+    CHECK_EQ(core.handle_call("plugin.quiesce", "{}", out), 0);
+    CHECK(!runtime_request(core, "warm", fixture.target_ids[0], "p/a", "m", false));
+}
+
+void test_runtime_host_defaults_and_startup_validation() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(15000);
+    RulesRuntimeFixture fixture;
+    JsonValue fields;
+    CHECK(json_parse(fixture.plugin_yaml, fields));
+    fields.set("enabled", JsonValue::make_bool(true));
+    fields.set("priority", JsonValue::make_int(0));
+    fixture.plugin_yaml = json_stringify(fields);
+    fixture.boot->plugin_fingerprint = configuration_fingerprint(fields);
+    // 宿主向 DLL 下发默认字段，磁盘不一定显式写 priority；此处 full_yaml 故意不补。
+    for (int variant = 0; variant < 3; ++variant) {
+        auto boot = std::make_shared<HostBootContext>(*fixture.boot);
+        if (variant == 1) boot->previous_process_marker = "4100:100:restart";
+        PluginCore core([&](auto method, auto req, auto& out) {
+            if (variant == 2 && method == "host.auth.models") {
+                out = R"({"ok":true,"result":{"credentials":[]}})";
+                return true;
+            }
+            return fixture.host(method, req, out);
+        }, nullptr, [&](auto url, auto token, auto cancel) { return fixture.get(url, token, cancel); }, boot);
+        std::string out;
+        CHECK_EQ(core.handle_call("plugin.register", fixture.lifecycle(), out), 0);
+        bool folded = false;
+        for (int step = 0; step < 80; ++step) {
+            folded = runtime_request(core, "boot-check", fixture.target_ids[0], "p/a", "m");
+            if (folded) break;
+            Sleep(5);
+        }
+        check(folded == (variant == 0), "startup must normalize host defaults and require process/runtime evidence", __FILE__, __LINE__, std::to_string(variant));
+        if (variant == 1) {
+            const auto state = management_call(core, "GET", "/state");
+            const auto* directory = state.body.find("directory_status");
+            CHECK(directory && directory->is_string());
+            if (directory && directory->is_string()) CHECK_EQ(directory->as_string(), std::string("restart_required"));
+        }
+    }
+}
+
+void test_restart_gate_uses_cpa_process_identity() {
+    using namespace xctf;
+    RulesRuntimeFixture fixture;
+    const auto fields = plugin_config_write_fields(fixture.config, "startup-commit");
+    const auto fingerprint = fixture.boot->plugin_fingerprint;
+    const auto etag = "\"" + fixture.boot->config_sha256 + "\"";
+    auto valid_boot = *fixture.boot;
+    CHECK(startup_evidence_matches(valid_boot, etag, fingerprint));
+    for (int variant = 0; variant < 5; ++variant) {
+        auto observation = valid_boot;
+        if (variant == 0) observation.previous_process_marker = "4100:100:restart";
+        if (variant == 1) observation.previous_process_marker = "4100:100:seen";
+        if (variant == 2) observation.config_path.clear();
+        if (variant == 3) observation.config_modified_at = 101;
+        if (variant == 4) observation.plugin_fingerprint = "wrong";
+        CHECK(!startup_evidence_matches(observation, etag, fingerprint));
+    }
+    for (const char* broken : {"broken", "4100:not-a-time:restart", "0:0:seen", "4100:100:unknown"}) {
+        auto observation = valid_boot;
+        observation.previous_process_marker = broken;
+        check(!startup_evidence_matches(observation, etag, fingerprint), "malformed process marker must keep rules paused", __FILE__, __LINE__, broken);
+    }
+    CHECK(!startup_evidence_matches(valid_boot, "\"wrong\"", fingerprint));
+    valid_boot.created_at = 200;
+    valid_boot.previous_process_marker = "4100:100:restart";
+    CHECK(startup_evidence_matches(valid_boot, etag, fingerprint));
+}
+
+void test_v2_config_roundtrip_and_migration() {
+    using namespace xctf;
+    std::vector<std::string> warnings;
+    const std::string yaml = R"(enabled: true
+priority: 7
+config_version: 2
+rules_migrated: true
+trigger_turns: 88
+keep_turns: 33
+management_server_id: '87654321-1234-4234-8234-123456789abc'
+management_key: synthetic-key
+custom_host_flag: keep
+last_commit_id: commit-one
+rules:
+  - id: selected
+    provider_key: '["codex","站","https://a.test",""]'
+    provider_type: codex
+    provider_name: 站
+    base_url: https://a.test
+    models: [m, 'm(high)']
+    enabled: true
+  - id: pending
+    provider_key: ''
+    models: []
+    enabled: false
+    pending_provider: true
+    legacy_auth_ids: [unknown-id]
+)";
+    const auto parsed = parse_plugin_config_yaml(yaml, &warnings);
+    CHECK(parsed.valid);
+    CHECK(parsed.rules_migrated);
+    CHECK_EQ(parsed.config_version, 2);
+    CHECK_EQ(parsed.trigger_turns, 88);
+    CHECK_EQ(parsed.keep_turns, 33);
+    CHECK_EQ(parsed.management_server_id, std::string("87654321-1234-4234-8234-123456789abc"));
+    CHECK_EQ(parsed.last_commit_id, std::string("commit-one"));
+    CHECK_EQ(parsed.rules.size(), size_t(2));
+    CHECK(warnings.empty());
+    if (parsed.rules.size() == 2) {
+        CHECK_EQ(parsed.rules[0].models.size(), size_t(2));
+        CHECK(parsed.rules[0].enabled);
+        CHECK(parsed.rules[1].pending_provider);
+        CHECK_EQ(parsed.rules[1].legacy_auth_ids[0], std::string("unknown-id"));
+    }
+    // JSON 也是 YAML；往返只序列化插件自有保存字段，不复制口令或宿主字段。
+    const auto own_fields = plugin_config_write_fields(parsed, "commit-two");
+    CHECK(own_fields.find("management_key") == nullptr);
+    CHECK(own_fields.find("priority") == nullptr);
+    CHECK(own_fields.find("enabled") == nullptr);
+    const auto roundtrip = parse_plugin_config_yaml(json_stringify(own_fields));
+    CHECK(roundtrip.valid && roundtrip.rules_migrated);
+    CHECK_EQ(roundtrip.rules.size(), size_t(2));
+    CHECK_EQ(roundtrip.last_commit_id, std::string("commit-two"));
+    CHECK_EQ(roundtrip.trigger_turns, 88);
+    for (const char* invalid : {
+        "config_version: 2\nrules_migrated: true\nrules: wrong\n",
+        "config_version: 2\nrules_migrated: true\nrules: [{id: x, models: [], enabled: true}]\n",
+        "config_version: 2\nrules_migrated: true\nrules: [{id: x, models: [m], enabled: false}, {id: x, models: []}]\n",
+        "config_version: 2\nrules_migrated: true\nrules: [{id: x, models: [17], enabled: false}]\n",
+        "config_version: 2\nrules_migrated: true\nrules: [{id: x, models: [m], enabled: 'yes'}]\n",
+        "config_version: 3\nrules_migrated: true\nrules: []\n"
+    }) {
+        warnings.clear();
+        const auto bad = parse_plugin_config_yaml(invalid, &warnings);
+        check(!bad.valid, "invalid v2 config must not activate", __FILE__, __LINE__, invalid);
+        CHECK(!warnings.empty());
+    }
+    ProviderCatalog catalog;
+    CHECK(extract_provider_catalog(R"(api-keys:
+  codex:
+    - name: 星驰API
+      base-url: https://a.test
+      models: [{name: m, alias: a}, {name: n, alias: b}, {name: m, alias: c}]
+      keys: [{api-key: synthetic-first}, {api-key: synthetic-second}]
+    - name: 星驰API-无模型
+      base-url: https://empty.test
+      keys: [{api-key: empty-models}]
+    - name: chat公益站
+      base-url: https://chat.test
+      models: [{name: c}]
+      keys: [{api-key: synthetic-chat}]
+)", catalog));
+    CHECK_EQ(catalog.providers.size(), size_t(3));
+    if (catalog.providers.size() != 3) return;
+    PluginConfig legacy;
+    legacy.trigger_turns = 88;
+    legacy.keep_turns = 33;
+    legacy.management_server_id = "87654321-1234-4234-8234-123456789abc";
+    for (const auto& provider : catalog.providers) {
+        if (provider.provider_name == u8"chat公益站") legacy.target_auth_ids.push_back(provider.credentials[0].auth_id);
+    }
+    legacy.target_auth_ids.push_back("unknown-id");
+    legacy.target_auth_ids.push_back("unknown-id");
+    const auto migrated = migrate_legacy_config(legacy, catalog);
+    CHECK(migrated.valid && migrated.rules_migrated);
+    CHECK_EQ(migrated.config_version, 2);
+    CHECK_EQ(migrated.rules.size(), size_t(4));
+    CHECK_EQ(migrated.trigger_turns, 88);
+    CHECK_EQ(migrated.keep_turns, 33);
+    std::unordered_set<std::string> ids;
+    size_t active = 0, pending = 0, no_models = 0;
+    for (const auto& rule : migrated.rules) {
+        CHECK(!rule.id.empty());
+        CHECK(ids.insert(rule.id).second);
+        if (rule.pending_provider) {
+            ++pending;
+            CHECK(!rule.enabled && rule.models.empty());
+            CHECK_EQ(rule.legacy_auth_ids.size(), size_t(1));
+            CHECK_EQ(rule.legacy_auth_ids[0], std::string("unknown-id"));
+        } else if (rule.models.empty()) {
+            ++no_models;
+            CHECK(!rule.enabled);
+        } else {
+            ++active;
+            CHECK(rule.enabled);
+            if (rule.provider_name == u8"星驰API") CHECK_EQ(rule.models.size(), size_t(2));
+        }
+    }
+    CHECK_EQ(active, size_t(2));
+    CHECK_EQ(pending, size_t(1));
+    CHECK_EQ(no_models, size_t(1));
+    PluginConfig deleted = migrated;
+    deleted.rules.clear();
+    const auto again = migrate_legacy_config(deleted, catalog);
+    CHECK(again.rules_migrated && again.rules.empty());
+    const auto empty = parse_plugin_config_yaml("config_version: 2\nrules_migrated: true\nrules: []\n");
+    CHECK(empty.valid && migrate_legacy_config(empty, catalog).rules.empty());
+    const auto high = parse_plugin_config_yaml("trigger_turns: 500\nkeep_turns: 200\n");
+    CHECK_EQ(high.trigger_turns, 500);
+    CHECK_EQ(high.keep_turns, 200);
+}
+
+void test_model_resolution_is_unique_or_passthrough() {
+    using namespace xctf;
+    ProviderCredential credential;
+    credential.auth_id = "openai-compatibility:site:synthetic";
+    credential.prefix = "p";
+    credential.routing_models = {{"m", "a"}, {"m(high)", "literal"}, {"n", "pool"}, {"m", "pool"}};
+    std::string selected = "unchanged";
+    CHECK(resolve_selected_model(credential, "p/a(high)", "m(high)", selected));
+    CHECK_EQ(selected, std::string("m"));
+    CHECK(resolve_selected_model(credential, "p/literal", "m(high)", selected));
+    CHECK_EQ(selected, std::string("m(high)"));
+    CHECK(resolve_selected_model(credential, "p/pool", "n", selected));
+    CHECK_EQ(selected, std::string("n"));
+    CHECK(resolve_selected_model(credential, "p/pool", "m", selected));
+    CHECK_EQ(selected, std::string("m"));
+    CHECK(!resolve_selected_model(credential, "p/pool", "unselected", selected));
+    CHECK(!resolve_selected_model(credential, "p/unknown", "m", selected));
+    CHECK(resolve_selected_model(credential, "p/A(HIGH)", "m(HIGH)", selected));
+    CHECK_EQ(selected, std::string("m"));
+    credential.routing_models = {{"m", "a"}, {"m(high)", "a"}};
+    CHECK(!resolve_selected_model(credential, "p/a(high)", "m(high)", selected));
+    CHECK(selected.empty());
+    std::reverse(credential.routing_models.begin(), credential.routing_models.end());
+    CHECK(!resolve_selected_model(credential, "p/a(high)", "m(high)", selected));
+    CHECK(resolve_selected_model(credential, "p/a", "m", selected));
+    CHECK_EQ(selected, std::string("m"));
+    // 两个别名可以指向同一真实模型；不得把重复映射当成不同模型。
+    credential.routing_models = {{"m", "a"}, {"m", "a"}, {"m", "b"}};
+    CHECK(resolve_selected_model(credential, "p/a(high)", "m(high)", selected));
+    CHECK_EQ(selected, std::string("m"));
+    credential.routing_models = {{"m", "a(high)"}, {"n", "a"}};
+    CHECK(resolve_selected_model(credential, "p/a(high)", "m(high)", selected));
+    CHECK_EQ(selected, std::string("m"));
+    CHECK(!resolve_selected_model(credential, "p/a(high)", "n(high)", selected));
+}
+
+void test_provider_catalog_v8_families_and_rotation() {
+    using namespace xctf;
+    // 期望值根据目标宿主的逐族输入字段独立计算，不调用待测 ID 生成器。
+    const std::pair<const char*, const char*> vectors[] = {
+        {"codex", "codex:apikey:098d7bb7c01d"},
+        {"claude", "claude:apikey:00b570a901fe"},
+        {"gemini", "gemini:apikey:250950a6fe75"},
+        {"vertex", "vertex:apikey:9ac305e23ffb"},
+        {"xai", "xai:apikey:2450c3d29776"},
+        {"interactions", "gemini-interactions:apikey:adab87892aff"},
+        {"meta", "meta:apikey:08649b249da3"},
+        {"openai-compatibility", "openai-compatibility:shared:5c396b7df634"},
+    };
+    for (const auto& vector : vectors) {
+        const std::string family = vector.first;
+        const std::string yaml = "api-keys:\n  " + family + ":\n"
+            "    - name: shared\n      base-url: https://catalog.test/v1\n      prefix: /team/\n"
+            "      models: [{name: m, alias: a}, {name: m, alias: b}, {name: n, alias: a}]\n"
+            "      keys: [{api-key: gold-" + family + "}]\n";
+        ProviderCatalog catalog;
+        std::string err;
+        CHECK(extract_provider_catalog(yaml, catalog, &err));
+        CHECK_EQ(catalog.providers.size(), size_t(1));
+        if (catalog.providers.size() != 1) continue;
+        const auto& provider = catalog.providers[0];
+        CHECK_EQ(provider.provider_type, family);
+        CHECK_EQ(provider.provider_name, std::string("shared"));
+        CHECK_EQ(provider.prefix, std::string("team"));
+        CHECK(!provider.ambiguous);
+        CHECK_EQ(provider.provider_key, "[\"" + family + "\",\"shared\",\"https://catalog.test/v1\",\"team\"]");
+        CHECK_EQ(provider.credentials.size(), size_t(1));
+        if (provider.credentials.size() == 1) {
+            CHECK_EQ(provider.credentials[0].auth_id, std::string(vector.second));
+            CHECK_EQ(provider.credentials[0].identity_digest.size(), size_t(64));
+            CHECK_EQ(provider.credentials[0].prefix, std::string("team"));
+            CHECK_EQ(provider.credentials[0].routing_models.size(), size_t(3));
+            CHECK_EQ(catalog.by_auth_id.at(vector.second).size(), size_t(1));
+        }
+        CHECK_EQ(provider.models.size(), size_t(2));
+        if (provider.models.size() == 2) {
+            CHECK_EQ(provider.models[0].name, std::string("m"));
+            CHECK_EQ(provider.models[0].aliases.size(), size_t(2));
+            CHECK_EQ(provider.models[0].aliases[0], std::string("a"));
+            CHECK_EQ(provider.models[0].aliases[1], std::string("b"));
+        }
+        std::string rotated_yaml = yaml;
+        const auto key_pos = rotated_yaml.find("gold-" + family);
+        rotated_yaml.replace(key_pos, 5 + family.size(), "rotated-key");
+        ProviderCatalog rotated;
+        CHECK(extract_provider_catalog(rotated_yaml, rotated));
+        CHECK_EQ(rotated.providers[0].provider_key, provider.provider_key);
+        CHECK(rotated.providers[0].credentials[0].auth_id != provider.credentials[0].auth_id);
+    }
+    {
+        const std::string yaml = R"(api-keys:
+  codex:
+    - name: shared
+      base-url: https://catalog.test/v1
+      prefix: grp
+      models: [{name: m, alias: a}]
+      keys:
+        - api-key: first
+        - api-key: second
+          prefix: key
+          models: [{name: n, alias: b}]
+  claude:
+    - name: shared
+      base-url: https://claude.test
+      keys: [{api-key: third}]
+codex-api-key:
+  - api-key: ignored
+    base-url: https://ignored.test
+    name: legacy-shadowed
+openai-compatibility:
+  - name: compat-legacy
+    base-url: https://compat.test
+    api-key-entries: [{api-key: c1}, {api-key: c2}]
+  - name: hidden
+    disabled: true
+    base-url: https://hidden.test
+)";
+        ProviderCatalog catalog;
+        CHECK(extract_provider_catalog(yaml, catalog));
+        CHECK_EQ(catalog.providers.size(), size_t(3));
+        if (catalog.providers.size() == 3) {
+            const auto& codex = catalog.providers[catalog.by_key.at("[\"codex\",\"shared\",\"https://catalog.test/v1\",\"grp\"]")];
+            CHECK_EQ(codex.credentials.size(), size_t(2));
+            CHECK_EQ(codex.models.size(), size_t(2));
+            CHECK_EQ(codex.credentials[0].routing_models[0].name, std::string("m"));
+            CHECK_EQ(codex.credentials[1].routing_models[0].name, std::string("n"));
+            CHECK_EQ(codex.credentials[1].prefix, std::string("key"));
+            bool saw_no_models = false;
+            bool saw_compat = false;
+            for (const auto& p : catalog.providers) {
+                if (p.provider_type == "claude") saw_no_models = p.models.empty();
+                if (p.provider_name == "compat-legacy") saw_compat = p.credentials.size() == 2;
+                CHECK(p.provider_name != "hidden" && p.provider_name != "legacy-shadowed");
+            }
+            CHECK(saw_no_models);
+            CHECK(saw_compat);
+        }
+    }
+    {
+        // Gemini/Interactions 及 Vertex 的重复 key 被宿主去重，而非加位置后缀。
+        for (const char* family : {"gemini", "interactions", "vertex"}) {
+            const std::string yaml = std::string("api-keys:\n  ") + family +
+                ":\n    - name: dedup\n      base-url: https://dedup.test\n"
+                "      keys: [{api-key: repeated}, {api-key: repeated}, {api-key: unique}]\n";
+            ProviderCatalog catalog;
+            CHECK(extract_provider_catalog(yaml, catalog));
+            CHECK_EQ(catalog.providers.size(), size_t(1));
+            if (catalog.providers.size() == 1) CHECK_EQ(catalog.providers[0].credentials.size(), size_t(2));
+        }
+        ProviderCatalog meta;
+        CHECK(extract_provider_catalog("api-keys:\n  meta:\n    - name: meta-default\n      keys: [{api-key: valid}, {api-key: 'dca:skip'}]\n", meta));
+        CHECK_EQ(meta.providers.size(), size_t(1));
+        if (meta.providers.size() == 1) {
+            CHECK_EQ(meta.providers[0].credentials.size(), size_t(1));
+            CHECK_EQ(meta.providers[0].base_url, std::string("https://api.meta.ai/v1"));
+        }
+    }
+}
+
+void test_provider_catalog_indented_flow_value() {
+    using namespace xctf;
+    ProviderCatalog catalog;
+    std::string error;
+    CHECK(extract_provider_catalog("api-keys:\n  codex:\n    - name: no-models\n      base-url: https://catalog.test\n      models:\n        []\n      keys: [{api-key: synthetic}]\n", catalog, &error));
+    CHECK_EQ(catalog.providers.size(), size_t(1));
+    if (catalog.providers.size() == 1) CHECK(catalog.providers[0].models.empty());
+}
+
+void test_provider_catalog_fail_closed() {
+    using namespace xctf;
+    for (const char* invalid : {
+        "api-keys: wrong\n",
+        "api-keys:\n\tcodex: []\n",
+        "api-keys: {codex: [{name: bad, keys: wrong}]}\n",
+        "api-keys: {codex: [{name: bad, keys: [{api-key: [bad]}]}]}\n",
+        "api-keys: {codex: [{name: bad, keys: [], models: wrong}]}\n",
+        "api-keys: {claude: [{disabled: true, keys: []}]}\n",
+        "api-keys: {vertex: [{keys: [{api-key: k, base-url: https://wrong.test}]}]}\n"
+    }) {
+        ProviderCatalog catalog;
+        std::string err;
+        check(!extract_provider_catalog(invalid, catalog, &err),
+              "invalid provider config must be rejected", __FILE__, __LINE__, invalid);
+        CHECK(catalog.providers.empty());
+        check(!err.empty(), "invalid provider config must explain failure", __FILE__, __LINE__, invalid);
+    }
+    const std::string collision = R"(api-keys:
+  openai-compatibility:
+    - name: same
+      prefix: one
+      base-url: https://same.test/v1
+      models: [{name: m}]
+      keys: [{api-key: repeated}]
+    - name: same
+      prefix: two
+      base-url: https://same.test/v1
+      models: [{name: m}]
+      keys: [{api-key: repeated}]
+)";
+    ProviderCatalog catalog;
+    CHECK(extract_provider_catalog(collision, catalog));
+    CHECK_EQ(catalog.providers.size(), size_t(2));
+    if (catalog.providers.size() == 2) {
+        CHECK(catalog.providers[0].provider_key != catalog.providers[1].provider_key);
+        CHECK(catalog.providers[0].ambiguous && catalog.providers[1].ambiguous);
+        CHECK_EQ(catalog.providers[0].credentials[0].identity_digest,
+                 catalog.providers[1].credentials[0].identity_digest);
+        CHECK_EQ(catalog.providers[1].credentials[0].auth_id,
+                 catalog.providers[0].credentials[0].auth_id + "-1");
+    }
+    CHECK(extract_provider_catalog(R"(api-keys:
+  codex:
+    - {name: same, base-url: 'https://same.test', keys: [{api-key: first}]}
+    - {name: same, base-url: 'https://same.test', keys: [{api-key: second}]}
+)", catalog));
+    CHECK_EQ(catalog.providers.size(), size_t(2));
+    if (catalog.providers.size() == 2) CHECK(catalog.providers[0].ambiguous && catalog.providers[1].ambiguous);
+    // 分隔符在字段内不能造成复合身份碰撞。
+    CHECK(extract_provider_catalog(R"(api-keys:
+  codex:
+    - {name: 'one|two', base-url: 'https://a.test', prefix: x, keys: [{api-key: first}]}
+    - {name: one, base-url: 'two|https://a.test', prefix: x, keys: [{api-key: second}]}
+)", catalog));
+    CHECK_EQ(catalog.providers.size(), size_t(2));
+    if (catalog.providers.size() == 2) CHECK(catalog.providers[0].provider_key != catalog.providers[1].provider_key);
 }
 
 void test_provider_autodetect_golden_and_yaml() {
@@ -3105,6 +5030,7 @@ void test_rpc_bg_refresh_zero_traffic_and_lifecycle() {
     std::vector<std::string> all_logs;
     std::atomic<int> host_auth_calls{0};
     std::atomic<int> http_calls{0};
+    std::string plugin_yaml;
     int mode = 0; // 0=conn fail, 1=yaml1, 2=yaml2(new provider), 3=http500, 4=bad yaml, 5=throw runtime_error, 6=throw bad_alloc
 
     const std::string yaml_v1 =
@@ -3142,31 +5068,25 @@ void test_rpc_bg_refresh_zero_traffic_and_lifecycle() {
             return false;
         },
         [&]() { return fake_now.load(); },
-        [&](std::string_view, std::string_view, std::shared_ptr<HttpCancelState>) -> LocalHttpResult {
-            http_calls.fetch_add(1);
+        [&](std::string_view url, std::string_view, std::shared_ptr<HttpCancelState>) -> LocalHttpResult {
             int cur_mode = 0;
             {
                 std::lock_guard<std::mutex> lk(mock_mu);
                 cur_mode = mode;
             }
+            if (cur_mode != 0 && url.find("/server/server-id") != std::string_view::npos)
+                return legacy_config_response(url, {}, plugin_yaml);
+            http_calls.fetch_add(1);
             LocalHttpResult r;
+            r.server_id = kSyntheticInstance;
+            r.etag = "\"synthetic-failure\"";
             if (cur_mode == 0) {
                 r.ok = false;
                 r.error_code = "conn_refused";
                 return r;
             }
-            if (cur_mode == 1) {
-                r.ok = true;
-                r.status_code = 200;
-                r.body = yaml_v1;
-                return r;
-            }
-            if (cur_mode == 2) {
-                r.ok = true;
-                r.status_code = 200;
-                r.body = yaml_v2;
-                return r;
-            }
+            if (cur_mode == 1) return legacy_config_response(url, yaml_v1, plugin_yaml);
+            if (cur_mode == 2) return legacy_config_response(url, yaml_v2, plugin_yaml);
             if (cur_mode == 3) {
                 r.ok = true;
                 r.status_code = 500;
@@ -3194,12 +5114,13 @@ void test_rpc_bg_refresh_zero_traffic_and_lifecycle() {
     };
 
     // 1. Startup with mode=0 (port not ready yet): zero traffic triggers attempt #1, then 1s backoff retries
-    std::string cfg_b64 = base64_encode(
+    plugin_yaml = with_instance_id(
         "management_url: \"http://127.0.0.1:8317\"\n"
         "management_key: \"SECRET_MGMT_KEY_999\"\n"
         "target_name_prefix: \"星驰API\"\n"
         "target_auth_ids: \"manual:apikey:111111111111\"\n"
         "refresh_interval_seconds: 60\n");
+    std::string cfg_b64 = base64_encode(plugin_yaml);
     std::string out;
     std::string reg_req = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_b64 + "\"}";
     auto t0 = std::chrono::steady_clock::now();
@@ -3380,11 +5301,15 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
         "      keys:\n"
         "        - api-key: \"sk-test-codex-001\"\n";
     std::atomic<int> healthy_hits{0};
+    std::string healthy_plugin_yaml;
     LoopbackHttpStub healthy_stub(
-        [&](SOCKET c, const std::string&) {
-            healthy_hits.fetch_add(1);
-            std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(healthy_yaml.size()) +
-                               "\r\nConnection: close\r\n\r\n" + healthy_yaml;
+        [&](SOCKET c, const std::string& request) {
+            const bool identity = request.find("GET /v8/management/server/server-id ") == 0;
+            if (!identity) healthy_hits.fetch_add(1);
+            const auto reply = legacy_config_response(identity ? "/server/server-id" : "/config.yaml", healthy_yaml, healthy_plugin_yaml);
+            std::string resp = "HTTP/1.1 200 OK\r\nX-Cpa-Server-Id: " + std::string(kSyntheticInstance) +
+                               "\r\nETag: " + reply.etag + "\r\nContent-Length: " + std::to_string(reply.body.size()) +
+                               "\r\nConnection: close\r\n\r\n" + reply.body;
             send(c, resp.data(), static_cast<int>(resp.size()), 0);
         },
         4, 6000);
@@ -3396,8 +5321,8 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
         },
         nullptr); // Uses real async winhttp_local_get!
 
-    std::string cfg_stalled = base64_encode(
-        "management_url: \"" + stalled_stub.url("") + "\"\nmanagement_key: \"tok\"\n");
+    std::string cfg_stalled = base64_encode(with_instance_id(
+        "management_url: \"" + stalled_stub.url("") + "\"\nmanagement_key: \"tok\"\n"));
     std::string out;
     std::string reg_stalled = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_stalled + "\"}";
     CHECK_EQ(core.handle_call("plugin.register", reg_stalled, out), 0);
@@ -3426,8 +5351,9 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
     // Reconfigure to healthy server while old request is still stalled -> MUST cancel old request
     // and fetch from healthy server WITHOUT waiting 4s for stalled_stub!
     auto t_rec = std::chrono::steady_clock::now();
-    std::string cfg_healthy = base64_encode(
+    healthy_plugin_yaml = with_instance_id(
         "management_url: \"" + healthy_stub.url("") + "\"\nmanagement_key: \"tok\"\n");
+    std::string cfg_healthy = base64_encode(healthy_plugin_yaml);
     std::string rec_healthy = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_healthy + "\"}";
     CHECK_EQ(core.handle_call("plugin.reconfigure", rec_healthy, out), 0);
     CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3464,8 +5390,8 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
             body_stalled.store(true);
             for (int i = 0; i < 200 && !release_server.load(); ++i) Sleep(20);
         });
-        std::string cfg_stall2 = base64_encode(
-            "management_url: \"" + body_stall_stub.url("") + "\"\nmanagement_key: \"tok\"\n");
+        std::string cfg_stall2 = base64_encode(with_instance_id(
+            "management_url: \"" + body_stall_stub.url("") + "\"\nmanagement_key: \"tok\"\n"));
         std::string rec_stall2 = std::string(R"({"schema_version":7,"config_yaml":")") + cfg_stall2 + "\"}";
         CHECK_EQ(core.handle_call("plugin.reconfigure", rec_stall2, out), 0);
         for (int i = 0; i < 200 && !body_stalled.load(); ++i) Sleep(10);
@@ -3489,53 +5415,101 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    struct TestCase { const char* name; void (*run)(); };
+#define TEST_CASE(name) {#name, name}
+    const TestCase cases[] = {
+        TEST_CASE(test_claude_system_developer_fold_and_boundary),
+        TEST_CASE(test_claude_boundary_system_110_turns_19_messages),
+        TEST_CASE(test_chat_system_developer_boundary_tail),
+        TEST_CASE(test_chat_boundary_system_110_turns_19_messages),
+        TEST_CASE(test_responses_system_developer_boundary_tail),
+        TEST_CASE(test_responses_boundary_system_110_turns_19_messages),
+        TEST_CASE(test_sha256_vectors_and_secure_zero),
+        TEST_CASE(test_base64_roundtrip_and_invalid),
+        TEST_CASE(test_json_order_and_number_preservation),
+        TEST_CASE(test_json_utf16_surrogate_and_escapes),
+        TEST_CASE(test_json_invalid_and_deep_nesting),
+        TEST_CASE(test_config_yaml_parsing),
+        TEST_CASE(test_url_host_extraction),
+        TEST_CASE(test_loopback_http_stub_reads_fragmented_body),
+        TEST_CASE(test_local_http_request_headers_body_and_cancel),
+        TEST_CASE(test_local_http_async_no_proxy_and_cancel),
+        TEST_CASE(test_persist_etag_conflict_and_protection),
+        TEST_CASE(test_persist_disk_vs_runtime_confirmation),
+        TEST_CASE(test_management_target_identity),
+        TEST_CASE(test_legacy_without_instance_id),
+        TEST_CASE(test_migration_commit_before_snapshot),
+        TEST_CASE(test_review_same_node_disk_rollback_stays_paused),
+        TEST_CASE(test_review_failed_reload_resumes_management_only),
+        TEST_CASE(test_review_refresh_must_not_discard_callback),
+        TEST_CASE(test_review_excluded_model_status_matches_runtime),
+        TEST_CASE(test_review_identity_lock_survives_core_reload),
+        TEST_CASE(test_review_identity_lock_handover_inflight),
+        TEST_CASE(test_review_scalar_suffix_alias_identity),
+        TEST_CASE(test_review_save_candidate_replaced),
+        TEST_CASE(test_review_invalid_callback_pauses),
+        TEST_CASE(test_review_excluded_unselected_provider),
+        TEST_CASE(test_review_instance_failure_pauses_all_entries),
+        TEST_CASE(test_review_ambiguous_rule_can_disable),
+        TEST_CASE(test_review_recovery_readback_shutdown),
+        TEST_CASE(test_review_fill_instance_after_cold_start),
+        TEST_CASE(test_panel_html_contract),
+        TEST_CASE(test_management_routes_and_redaction),
+        TEST_CASE(test_management_crud_and_concurrency),
+        TEST_CASE(test_management_pending_repair_and_refresh_lock),
+        TEST_CASE(test_runtime_provider_model_dual_match),
+        TEST_CASE(test_runtime_snapshot_invalidation),
+        TEST_CASE(test_route_context_lifecycle),
+        TEST_CASE(test_restart_gate_uses_cpa_process_identity),
+        TEST_CASE(test_runtime_host_defaults_and_startup_validation),
+        TEST_CASE(test_v2_config_roundtrip_and_migration),
+        TEST_CASE(test_model_resolution_is_unique_or_passthrough),
+        TEST_CASE(test_provider_catalog_v8_families_and_rotation),
+        TEST_CASE(test_provider_catalog_fail_closed),
+        TEST_CASE(test_provider_catalog_indented_flow_value),
+        TEST_CASE(test_provider_autodetect_golden_and_yaml),
+        TEST_CASE(test_fold_turn_thresholds_and_step),
+        TEST_CASE(test_fold_cache_prefix_byte_identical),
+        TEST_CASE(test_fold_tool_boundary_and_role_alternation),
+        TEST_CASE(test_fold_content_fidelity_and_filtering),
+        TEST_CASE(test_fold_malformed_inputs),
+        TEST_CASE(test_fold_openai_chat_thresholds_and_cache_prefix),
+        TEST_CASE(test_fold_openai_chat_boundary_fidelity_and_fallback),
+        TEST_CASE(test_fold_openai_responses_thresholds_and_cache_prefix),
+        TEST_CASE(test_fold_openai_responses_boundary_fidelity_and_fallback),
+        TEST_CASE(test_rpc_register_and_reconfigure),
+        TEST_CASE(test_rpc_quiesce_shutdown_and_before_auth),
+        TEST_CASE(test_rpc_intercept_after_host_routing_and_cache),
+        TEST_CASE(test_rpc_cache_invalidation_generation_interleaving),
+        TEST_CASE(test_rpc_selected_auth_id_exact_match),
+        TEST_CASE(test_rpc_intercept_after_multi_format_and_error_fallback),
+        TEST_CASE(test_rpc_bg_refresh_zero_traffic_and_lifecycle),
+        TEST_CASE(test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel),
+        TEST_CASE(test_dll_c_abi_end_to_end),
+        TEST_CASE(test_dll_concurrent_reconfigure_and_shutdown),
+    };
+#undef TEST_CASE
     if (argc > 1) {
-        CHECK(argc >= 3 && std::strcmp(argv[1], "--case") == 0);
+        if (argc < 3 || std::strcmp(argv[1], "--case") != 0) {
+            std::cerr << "Usage: tests.exe --case <name> [name...]\n";
+            return 2;
+        }
         for (int i = 2; i < argc; ++i) {
-            if (std::strcmp(argv[i], "test_claude_system_developer_fold_and_boundary") == 0) test_claude_system_developer_fold_and_boundary();
-            else if (std::strcmp(argv[i], "test_claude_boundary_system_110_turns_19_messages") == 0) test_claude_boundary_system_110_turns_19_messages();
-            else if (std::strcmp(argv[i], "test_chat_system_developer_boundary_tail") == 0) test_chat_system_developer_boundary_tail();
-            else if (std::strcmp(argv[i], "test_chat_boundary_system_110_turns_19_messages") == 0) test_chat_boundary_system_110_turns_19_messages();
-            else if (std::strcmp(argv[i], "test_responses_system_developer_boundary_tail") == 0) test_responses_system_developer_boundary_tail();
-            else if (std::strcmp(argv[i], "test_responses_boundary_system_110_turns_19_messages") == 0) test_responses_boundary_system_110_turns_19_messages();
-            else if (std::strcmp(argv[i], "test_rpc_register_and_reconfigure") == 0) test_rpc_register_and_reconfigure();
-            else CHECK(false);
+            bool found = false;
+            for (const auto& test : cases) {
+                if (std::strcmp(argv[i], test.name) == 0) {
+                    test.run();
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std::cerr << "Unknown test case: " << argv[i] << "\n";
+                return 2;
+            }
         }
     } else {
-    test_claude_system_developer_fold_and_boundary();
-    test_claude_boundary_system_110_turns_19_messages();
-    test_chat_system_developer_boundary_tail();
-    test_chat_boundary_system_110_turns_19_messages();
-    test_responses_system_developer_boundary_tail();
-    test_responses_boundary_system_110_turns_19_messages();
-    test_sha256_vectors_and_secure_zero();
-    test_base64_roundtrip_and_invalid();
-    test_json_order_and_number_preservation();
-    test_json_utf16_surrogate_and_escapes();
-    test_json_invalid_and_deep_nesting();
-    test_config_yaml_parsing();
-    test_url_host_extraction();
-    test_local_http_async_no_proxy_and_cancel();
-    test_provider_autodetect_golden_and_yaml();
-    test_fold_turn_thresholds_and_step();
-    test_fold_cache_prefix_byte_identical();
-    test_fold_tool_boundary_and_role_alternation();
-    test_fold_content_fidelity_and_filtering();
-    test_fold_malformed_inputs();
-    test_fold_openai_chat_thresholds_and_cache_prefix();
-    test_fold_openai_chat_boundary_fidelity_and_fallback();
-    test_fold_openai_responses_thresholds_and_cache_prefix();
-    test_fold_openai_responses_boundary_fidelity_and_fallback();
-    test_rpc_register_and_reconfigure();
-    test_rpc_quiesce_shutdown_and_before_auth();
-    test_rpc_intercept_after_host_routing_and_cache();
-    test_rpc_cache_invalidation_generation_interleaving();
-    test_rpc_selected_auth_id_exact_match();
-    test_rpc_intercept_after_multi_format_and_error_fallback();
-    test_rpc_bg_refresh_zero_traffic_and_lifecycle();
-    test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel();
-    test_dll_c_abi_end_to_end();
-    test_dll_concurrent_reconfigure_and_shutdown();
+        for (const auto& test : cases) test.run();
     }
 
     if (g_failures > 0) {

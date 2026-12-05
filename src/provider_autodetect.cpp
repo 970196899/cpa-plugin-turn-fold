@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "sha256.hpp"
+#include "json.hpp"
 
 namespace xctf {
 
@@ -1429,6 +1430,24 @@ bool parse_yaml_document(std::string_view text, YamlNode& out_root, std::string&
         if (top.kind == BlockFrame::Kind::Map && !top.pending_key.empty()) {
             bool is_seq_item = (content.front() == '-' &&
                                 (content.size() == 1 || content[1] == ' ' || content[1] == '\t'));
+            if (ind > top.indent && (content.front() == '[' || content.front() == '{')) {
+                YamlNode value;
+                std::string inline_anchor;
+                bool nested = false;
+                size_t next = li + 1;
+                if (!parse_inline_value(content, top.indent, next, value, inline_anchor, nested) || nested) return false;
+                if (!pending_anchor_for_next_block.empty()) {
+                    anchors[pending_anchor_for_next_block] = value;
+                    pending_anchor_for_next_block.clear();
+                }
+                if (top.is_merge_target) {
+                    if (!apply_merge_block(top.node, value)) return false;
+                    top.is_merge_target = false;
+                } else top.node.map_set(std::move(top.pending_key), std::move(value));
+                top.pending_key.clear();
+                li = next;
+                continue;
+            }
             if (ind > top.indent || (ind == top.indent && is_seq_item)) {
                 BlockFrame child;
                 child.kind = is_seq_item ? BlockFrame::Kind::Seq : BlockFrame::Kind::Map;
@@ -2151,6 +2170,425 @@ bool extract_matching_auth_ids(std::string_view config_yaml,
 
     // Explicitly zero & destroy AST before returning
     root.zero_and_clear_iterative();
+    return true;
+}
+
+namespace {
+
+bool catalog_scalar(const YamlNode& node, std::string_view field, std::string& out,
+                    std::string& err) {
+    std::string_view raw;
+    if (!get_scalar_view(node, field, raw, err)) return false;
+    out = go_trim_space(raw);
+    return true;
+}
+
+const YamlNode* catalog_inherited(const YamlNode& group, const YamlNode& key,
+                                  std::string_view field) {
+    const auto* value = key.find(field);
+    return value && value->kind != YamlNode::Kind::Null ? value : group.find(field);
+}
+
+bool catalog_models(const YamlNode* node, std::vector<OrderedModel>& out, std::string& err) {
+    out.clear();
+    if (!node || node->kind == YamlNode::Kind::Null) return true;
+    if (node->kind != YamlNode::Kind::Seq || !node->seq) {
+        err = "models must be a YAML sequence";
+        return false;
+    }
+    for (const auto& item : node->seq->items) {
+        if (item.kind != YamlNode::Kind::Map) {
+            err = "model entry must be a YAML mapping";
+            return false;
+        }
+        OrderedModel model;
+        if (!catalog_scalar(item, "name", model.name, err) ||
+            !catalog_scalar(item, "alias", model.alias, err)) return false;
+        if (!model.name.empty()) out.push_back(std::move(model));
+    }
+    return true;
+}
+
+void catalog_display_models(ProviderEntry& provider, const std::vector<OrderedModel>& models) {
+    for (const auto& model : models) {
+        auto found = std::find_if(provider.models.begin(), provider.models.end(),
+            [&](const ProviderModelEntry& item) { return item.name == model.name; });
+        if (found == provider.models.end()) {
+            provider.models.push_back({model.name, {}});
+            found = provider.models.end() - 1;
+        }
+        if (!model.alias.empty() &&
+            std::find(found->aliases.begin(), found->aliases.end(), model.alias) == found->aliases.end()) {
+            found->aliases.push_back(model.alias);
+        }
+    }
+}
+
+std::string catalog_provider_key(const ProviderEntry& provider) {
+    JsonValue key = JsonValue::make_array();
+    for (const auto* field : {&provider.provider_type, &provider.provider_name,
+                              &provider.base_url, &provider.prefix}) {
+        key.as_array().push_back(JsonValue::make_string(*field));
+    }
+    return json_stringify(key);
+}
+
+std::string catalog_identity(std::string_view kind, const std::vector<std::string_view>& parts) {
+    Sha256 hash;
+    hash.update(kind);
+    for (const auto part : parts) {
+        hash.update_byte(0);
+        std::string trimmed = go_trim_space(part);
+        ScopedStringZero guard(trimmed);
+        hash.update(trimmed);
+    }
+    return hash.final_hex();
+}
+
+bool catalog_v8_group(const YamlNode& group, std::string_view family, std::string& err) {
+    if (!group.map) return false;
+    // 与目标宿主 expandV8Groups 一致；其余家族不接受 Compat 的 disabled。
+    if (family != "openai-compatibility") {
+        for (const auto& field : group.map->items) {
+            const auto& name = field.first;
+            if (name == "name" || name == "base-url" || name == "keys" ||
+                name == "auth_index" || name == "auth-index" || name == "priority" ||
+                name == "prefix" || name == "proxy-url" || name == "headers" ||
+                name == "models" || name == "excluded-models" || name == "disable-cooling" ||
+                name == "request-retry" || name == "request-scoped-errors" || name == "connection-pool" ||
+                ((family == "gemini" || family == "interactions") && name == "allow-vertex-signatures")) continue;
+            err = "unsupported provider group field";
+            return false;
+        }
+    }
+    const auto* keys = group.find("keys");
+    if (!keys || keys->kind != YamlNode::Kind::Seq || !keys->seq) {
+        err = "provider keys must be a YAML sequence";
+        return false;
+    }
+    return true;
+}
+
+bool catalog_process_family(const YamlNode* seq, std::string_view family, bool v8,
+                            ProviderCatalog& result, StableIDGenerator& ids, std::string& err) {
+    if (!seq || seq->kind == YamlNode::Kind::Null) return true;
+    if (seq->kind != YamlNode::Kind::Seq || !seq->seq) {
+        err = "provider section must be a YAML sequence";
+        return false;
+    }
+    const bool compat = family == "openai-compatibility";
+    const bool vertex = family == "vertex";
+    const bool gemini = family == "gemini" || family == "interactions";
+    std::unordered_map<std::string, size_t> deduplicated;
+    for (const auto& group : seq->seq->items) {
+        if (group.kind != YamlNode::Kind::Map) {
+            err = "provider entry must be a YAML mapping";
+            return false;
+        }
+        if (v8 && !catalog_v8_group(group, family, err)) return false;
+        if (compat) {
+            const auto* dis = group.find("disabled");
+            if (dis && dis->kind != YamlNode::Kind::Null) {
+                bool disabled = false;
+                if (!parse_bool_scalar(dis, disabled)) {
+                    err = "disabled must be a boolean";
+                    return false;
+                }
+                if (disabled) continue;
+            }
+        }
+        ProviderEntry provider;
+        provider.provider_type = std::string(family);
+        if (!catalog_scalar(group, "name", provider.provider_name, err) ||
+            !catalog_scalar(group, "base-url", provider.base_url, err) ||
+            !catalog_scalar(group, "prefix", provider.prefix, err)) return false;
+        provider.prefix = normalize_model_prefix(provider.prefix);
+        std::vector<OrderedModel> group_models;
+        if (!catalog_models(group.find("models"), group_models, err)) return false;
+        catalog_display_models(provider, group_models);
+        PoolConfig group_pool;
+        if (!parse_pool_node(group.find("connection-pool"), group_pool, err)) return false;
+        if (family == "meta" && provider.base_url.empty()) provider.base_url = "https://api.meta.ai/v1";
+        // 先校验凭据结构，再过滤宿主会移除的空地址组；不得掩盖非法类型。
+        const bool removed = (compat || family == "codex" || family == "xai") && provider.base_url.empty();
+        provider.provider_key = catalog_provider_key(provider);
+        const auto* keys = group.find("keys");
+        if (!v8 && compat && !keys) keys = group.find("api-key-entries");
+        std::vector<const YamlNode*> entries;
+        if (keys && keys->kind != YamlNode::Kind::Null) {
+            if (keys->kind != YamlNode::Kind::Seq || !keys->seq) {
+                err = "provider keys must be a YAML sequence";
+                return false;
+            }
+            for (const auto& key : keys->seq->items) entries.push_back(&key);
+        } else if (!v8 && !compat) {
+            entries.push_back(&group);
+        }
+        const bool keyless = compat && entries.empty();
+        if (keyless) entries.push_back(&group);
+        for (const auto* entry : entries) {
+            if (entry->kind != YamlNode::Kind::Map) {
+                err = "provider key entry must be a YAML mapping";
+                return false;
+            }
+            if (v8 && !compat && entry->find("base-url")) {
+                err = "base-url belongs to the provider group";
+                return false;
+            }
+            std::string secret;
+            ScopedStringZero secret_guard(secret);
+            if (!keyless && !catalog_scalar(*entry, "api-key", secret, err)) return false;
+            const std::string& base = provider.base_url;
+            if (!compat && (vertex ? secret.empty() : secret.empty() && base.empty())) continue;
+            if (family == "meta" && (secret.empty() || secret.rfind("dca:", 0) == 0)) continue;
+            ProviderCredential credential;
+            std::string proxy;
+            const auto* effective_prefix = compat ? group.find("prefix") : catalog_inherited(group, *entry, "prefix");
+            if (effective_prefix && effective_prefix->kind != YamlNode::Kind::Null) {
+                if (effective_prefix->kind != YamlNode::Kind::Scalar) {
+                    err = "prefix must be a scalar";
+                    return false;
+                }
+                credential.prefix = normalize_model_prefix(effective_prefix->scalar);
+            }
+            // Compat 不继承组 proxy-url，其余家族按非 null 的 key 覆盖。
+            const auto* effective_proxy = compat ? (keyless ? nullptr : entry->find("proxy-url"))
+                                                 : catalog_inherited(group, *entry, "proxy-url");
+            if (effective_proxy && effective_proxy->kind != YamlNode::Kind::Null) {
+                if (effective_proxy->kind != YamlNode::Kind::Scalar) {
+                    err = "proxy-url must be a scalar";
+                    return false;
+                }
+                proxy = go_trim_space(effective_proxy->scalar);
+            }
+            std::string headers;
+            ScopedStringZero headers_guard(headers);
+            if (!format_sorted_headers(compat ? group.find("headers") : catalog_inherited(group, *entry, "headers"),
+                                        headers, err)) return false;
+            PoolConfig key_pool;
+            if (!keyless && !parse_pool_node(entry->find("connection-pool"), key_pool, err)) return false;
+            const auto pool = compat ? merge_pool_compat(group_pool, key_pool)
+                                     : merge_pool_claude_codex(group_pool, key_pool);
+            const std::string pool_id = format_pool_dedup_id(pool);
+            const auto* model_node = compat ? group.find("models") : catalog_inherited(group, *entry, "models");
+            if (!catalog_models(model_node, credential.routing_models, err)) return false;
+            const auto* excluded = compat ? nullptr : catalog_inherited(group, *entry, "excluded-models");
+            if (excluded && excluded->kind != YamlNode::Kind::Null) {
+                if (excluded->kind != YamlNode::Kind::Seq || !excluded->seq) { err = "excluded-models must be a sequence"; return false; }
+                for (const auto& pattern : excluded->seq->items) {
+                    if (pattern.kind != YamlNode::Kind::Scalar) { err = "excluded model must be a string"; return false; }
+                    credential.excluded_models.push_back(go_to_lower_utf8(go_trim_space(pattern.scalar)));
+                }
+            }
+            catalog_display_models(provider, credential.routing_models);
+            if (removed) continue;
+            std::string kind;
+            std::vector<std::string_view> parts;
+            if (compat) {
+                std::string name = go_to_lower_utf8(provider.provider_name);
+                if (name.empty()) name = "openai-compatibility";
+                kind = "openai-compatibility:" + name;
+                if (keyless) parts = {base};
+                else parts = {secret, base, proxy};
+            } else {
+                kind = family == "interactions" ? "gemini-interactions:apikey" : std::string(family) + ":apikey";
+                parts = {secret, base, proxy};
+                if (!vertex) {
+                    parts.push_back(credential.prefix);
+                    parts.push_back(headers);
+                }
+            }
+            if (!pool_id.empty()) parts.push_back(pool_id);
+            credential.identity_digest = catalog_identity(kind, parts);
+            std::string dedup_key = credential.identity_digest;
+            if (vertex) {
+                std::string seed = secret + "|" + base;
+                ScopedStringZero seed_guard(seed);
+                seed.push_back('\0');
+                seed += pool_id;
+                dedup_key = sha256_hex(seed);
+            }
+            if (gemini || vertex) {
+                const auto inserted = deduplicated.emplace(dedup_key, result.providers.size());
+                if (!inserted.second) {
+                    if (inserted.first->second != result.providers.size()) {
+                        result.providers[inserted.first->second].ambiguous = true;
+                        provider.ambiguous = true;
+                    }
+                    continue;
+                }
+            }
+            credential.auth_id = ids.next(kind, parts);
+            provider.credentials.push_back(std::move(credential));
+        }
+        if (!removed) result.providers.push_back(std::move(provider));
+    }
+    return true;
+}
+
+} // namespace
+
+bool model_is_excluded(const ProviderCredential& credential, const OrderedModel& model) {
+    const auto matches = [](std::string_view pattern, std::string_view text) {
+        size_t p = 0, t = 0, star = std::string_view::npos, resume = 0;
+        while (t < text.size()) {
+            if (p < pattern.size() && pattern[p] != '*' && pattern[p] == text[t]) { ++p; ++t; }
+            else if (p < pattern.size() && pattern[p] == '*') { star = p++; resume = t; }
+            else if (star != std::string_view::npos) { p = star + 1; t = ++resume; }
+            else return false;
+        }
+        while (p < pattern.size() && pattern[p] == '*') ++p;
+        return p == pattern.size();
+    };
+    const auto name = go_to_lower_utf8(go_trim_space(model.name));
+    const auto alias = go_to_lower_utf8(go_trim_space(model.alias.empty() ? model.name : model.alias));
+    for (const auto& pattern : credential.excluded_models) {
+        if (!pattern.empty() && (matches(pattern, name) || matches(pattern, alias))) return true;
+    }
+    return false;
+}
+
+void clear_sensitive_json(JsonValue& value) noexcept {
+    JsonValue::ArrayNode* arrays = nullptr;
+    JsonValue::ObjectNode* objects = nullptr;
+    const auto detach = [&](JsonValue& node) {
+        if (!node.str_val.empty()) secure_zero(node.str_val.data(), node.str_val.size());
+        node.str_val.clear();
+        if (node.arr_node) {
+            node.arr_node->next_free = arrays;
+            arrays = node.arr_node;
+            node.arr_node = nullptr;
+        }
+        if (node.obj_node) {
+            node.obj_node->next_free = objects;
+            objects = node.obj_node;
+            node.obj_node = nullptr;
+        }
+        node.type = JsonValue::Type::Null;
+        node.bool_val = false;
+    };
+    detach(value);
+    while (arrays || objects) {
+        if (arrays) {
+            auto* current = arrays;
+            arrays = current->next_free;
+            for (auto& item : current->items) detach(item);
+            delete current;
+        } else {
+            auto* current = objects;
+            objects = current->next_free;
+            for (auto& item : current->items) {
+                if (!item.first.empty()) secure_zero(item.first.data(), item.first.size());
+                detach(item.second);
+            }
+            delete current;
+        }
+    }
+}
+
+bool parse_yaml_to_json(std::string_view yaml, JsonValue& out, std::string* err) {
+    clear_sensitive_json(out);
+    if (err) err->clear();
+    YamlNode root;
+    std::string error;
+    if (!parse_yaml_document(yaml, root, error)) {
+        if (err) *err = error.empty() ? "invalid YAML mapping" : error;
+        return false;
+    }
+    JsonValue candidate;
+    ScopedJsonZero guard(candidate);
+    struct Copy { const YamlNode* from; JsonValue* to; };
+    std::vector<Copy> pending{{&root, &candidate}};
+    while (!pending.empty()) {
+        const auto item = pending.back();
+        pending.pop_back();
+        const auto& source = *item.from;
+        auto& target = *item.to;
+        if (source.kind == YamlNode::Kind::Map && source.map) {
+            target = JsonValue::make_object();
+            auto& fields = target.as_object();
+            fields.resize(source.map->items.size());
+            for (size_t i = 0; i < fields.size(); ++i) {
+                fields[i].first = source.map->items[i].first;
+                pending.push_back({&source.map->items[i].second, &fields[i].second});
+            }
+        } else if (source.kind == YamlNode::Kind::Seq && source.seq) {
+            target = JsonValue::make_array();
+            auto& items = target.as_array();
+            items.resize(source.seq->items.size());
+            for (size_t i = 0; i < items.size(); ++i) pending.push_back({&source.seq->items[i], &items[i]});
+        } else if (source.kind == YamlNode::Kind::Scalar) {
+            const auto& text = source.scalar;
+            int64_t number = 0;
+            const auto numeric = std::from_chars(text.data(), text.data() + text.size(), number);
+            std::string lowered = go_to_lower_utf8(text);
+            ScopedStringZero lowered_guard(lowered);
+            if (!source.quoted && (lowered == "true" || lowered == "false")) {
+                target = JsonValue::make_bool(lowered == "true");
+            } else if (!source.quoted && !text.empty() && numeric.ec == std::errc() &&
+                       numeric.ptr == text.data() + text.size()) {
+                target = JsonValue::make_number_raw(text);
+            } else {
+                target = JsonValue::make_string(text);
+            }
+        }
+    }
+    out = std::move(candidate);
+    return true;
+}
+
+bool extract_provider_catalog(std::string_view config_yaml, ProviderCatalog& out_catalog, std::string* err) {
+    out_catalog = {};
+    if (err) err->clear();
+    YamlNode root;
+    std::string error;
+    if (!parse_yaml_document(config_yaml, root, error)) {
+        if (err) *err = error.empty() ? "invalid configuration YAML" : error;
+        return false;
+    }
+    const auto* api_keys = root.find("api-keys");
+    if (api_keys && api_keys->kind != YamlNode::Kind::Null &&
+        api_keys->kind != YamlNode::Kind::Map && api_keys->kind != YamlNode::Kind::Seq) {
+        if (err) *err = "api-keys must be a mapping or sequence";
+        return false;
+    }
+    const auto* v8 = api_keys && api_keys->kind == YamlNode::Kind::Map ? api_keys : nullptr;
+    const std::pair<const char*, const char*> families[] = {
+        {"gemini", "gemini-api-key"}, {"interactions", "interactions-api-key"},
+        {"claude", "claude-api-key"}, {"codex", "codex-api-key"},
+        {"xai", "xai-api-key"}, {"meta", "meta-api-key"},
+        {"openai-compatibility", "openai-compatibility"}, {"vertex", "vertex-api-key"}
+    };
+    ProviderCatalog candidate;
+    StableIDGenerator ids;
+    for (const auto& family : families) {
+        const auto* seq = v8 ? v8->find(family.first) : nullptr;
+        const bool is_v8 = seq != nullptr;
+        if (!seq) seq = root.find(family.second);
+        if (!catalog_process_family(seq, family.first, is_v8, candidate, ids, error)) {
+            if (err) *err = error.empty() ? "invalid provider configuration" : error;
+            return false;
+        }
+    }
+    std::unordered_map<std::string, size_t> identities;
+    for (size_t i = 0; i < candidate.providers.size(); ++i) {
+        auto& provider = candidate.providers[i];
+        const auto key_inserted = candidate.by_key.emplace(provider.provider_key, i);
+        if (!key_inserted.second) {
+            provider.ambiguous = true;
+            candidate.providers[key_inserted.first->second].ambiguous = true;
+        }
+        for (const auto& credential : provider.credentials) {
+            auto& owners = candidate.by_auth_id[credential.auth_id];
+            if (std::find(owners.begin(), owners.end(), i) == owners.end()) owners.push_back(i);
+            const auto inserted = identities.emplace(credential.identity_digest, i);
+            if (!inserted.second && inserted.first->second != i) {
+                provider.ambiguous = true;
+                candidate.providers[inserted.first->second].ambiguous = true;
+            }
+        }
+    }
+    out_catalog = std::move(candidate);
     return true;
 }
 

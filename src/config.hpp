@@ -22,6 +22,18 @@ struct RefreshConfig {
     int refresh_interval_seconds = 60;
 };
 
+struct FoldRule {
+    std::string id;
+    std::string provider_key;
+    std::string provider_type;
+    std::string provider_name;
+    std::string base_url;
+    std::vector<std::string> models;
+    bool enabled = false;
+    bool pending_provider = false;
+    std::vector<std::string> legacy_auth_ids;
+};
+
 // Full plugin configuration (keeps trigger_turns/keep_turns directly accessible for folder.cpp).
 struct PluginConfig {
     std::string target_host = "api.xingchiapi.com";
@@ -34,6 +46,18 @@ struct PluginConfig {
     std::string management_key;
     int refresh_interval_seconds = 60;
 
+    bool valid = true;
+    int config_version = 1;
+    bool rules_migrated = false;
+    std::vector<FoldRule> rules;
+    std::string management_server_id;
+    std::string last_commit_id;
+    bool management_url_valid = true;
+    bool has_enabled = false;
+    bool enabled = true;
+    bool has_priority = false;
+    int priority = 0;
+
     RequestConfigSnapshot request_snapshot() const {
         return RequestConfigSnapshot{target_host, target_auth_ids, trigger_turns, keep_turns};
     }
@@ -43,6 +67,9 @@ struct PluginConfig {
                              refresh_interval_seconds};
     }
 };
+
+struct JsonValue;
+bool parse_fold_rule(const JsonValue& value, FoldRule& rule);
 
 PluginConfig parse_plugin_config_yaml(std::string_view yaml_text,
                                       std::vector<std::string>* warnings = nullptr);
