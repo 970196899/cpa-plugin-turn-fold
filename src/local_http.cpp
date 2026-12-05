@@ -357,7 +357,7 @@ LocalHttpResult winhttp_local_request_with_fault(const HttpRequest& request,
 
     // WINHTTP_ACCESS_TYPE_NO_PROXY bypasses CPA global proxy and system/env proxies.
     // WINHTTP_FLAG_ASYNC enables supported event-driven cancellation without cross-thread handle closing.
-    guard.hSession = WinHttpOpen(L"xingchi-turn-fold/0.2.3",
+    guard.hSession = WinHttpOpen(L"xingchi-turn-fold/0.3.0",
                                  WINHTTP_ACCESS_TYPE_NO_PROXY,
                                  WINHTTP_NO_PROXY_NAME,
                                  WINHTTP_NO_PROXY_BYPASS,

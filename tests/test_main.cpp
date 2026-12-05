@@ -1767,7 +1767,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && !meta->find("Name")->as_string().empty());
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.3"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.3.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 9);
@@ -2319,9 +2319,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.2.3.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.3.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.2.3.dll";
+    return "build\\xingchi-turn-fold-v0.3.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2358,7 +2358,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.2.3"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.3.0"));
 
     // intercept_before
     r = call_dll(plugin_api, "request.intercept_before", R"({"RequestID":"1"})", rc);
