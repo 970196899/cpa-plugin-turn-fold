@@ -74,8 +74,11 @@ bool parse_fold_rule(const JsonValue& value, FoldRule& out) {
         !read_string(value, "base_url", rule.base_url) ||
         !read_strings(value, "models", rule.models) ||
         !read_strings(value, "legacy_auth_ids", rule.legacy_auth_ids) ||
+        !read_strings(value, "allowed_auth_ids", rule.allowed_auth_ids) ||
         !read_bool(value, "enabled", rule.enabled) ||
-        !read_bool(value, "pending_provider", rule.pending_provider)) return false;
+        !read_bool(value, "pending_provider", rule.pending_provider) ||
+        !read_bool(value, "auto_enrolled", rule.auto_enrolled) ||
+        !read_bool(value, "manually_disabled", rule.manually_disabled)) return false;
     if (rule.enabled && (rule.pending_provider || rule.provider_key.empty() || rule.models.empty())) return false;
     out = std::move(rule);
     return true;
@@ -97,6 +100,12 @@ PluginConfig parse_plugin_config_yaml(std::string_view yaml_text, std::vector<st
     if (!read_bool(root, "rules_migrated", cfg.rules_migrated) ||
         !read_string(root, "management_server_id", cfg.management_server_id) ||
         !read_string(root, "last_commit_id", cfg.last_commit_id)) invalid("invalid plugin configuration fields");
+    if (root.find("data-dir")) {
+        if (!read_string(root, "data-dir", cfg.data_dir)) invalid("invalid data-dir");
+    } else if (root.find("data_dir")) {
+        if (!read_string(root, "data_dir", cfg.data_dir)) invalid("invalid data_dir");
+    }
+    cfg.data_dir = std::string(trim_ascii(cfg.data_dir));
     if (const auto* version = root.find("config_version")) {
         if (!read_int(version, cfg.config_version) || (cfg.config_version != 1 && cfg.config_version != 2)) {
             invalid("unsupported plugin config_version");

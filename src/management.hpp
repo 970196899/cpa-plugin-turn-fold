@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include "provider_autodetect.hpp"
 #include "local_http.hpp"
+#include "state_store.hpp"
 #include <mutex>
 #include <memory>
 #include <unordered_map>
@@ -28,7 +29,64 @@ std::string non_plugin_config_fingerprint(const JsonValue& root);
 std::string plugin_settings_fingerprint(const JsonValue& node);
 bool runtime_catalog_matches(const ProviderCatalog& catalog, const JsonValue& host_models);
 
+bool is_closed_static_provider_type(std::string_view provider_type);
+bool is_closed_static_auth_id(std::string_view auth_id);
+
+bool is_positive_auto_enroll_entry(std::string_view entry_path, std::string_view source_format);
+bool is_turn_limit_error_text(std::string_view err_text);
+bool has_ws_upgrade_headers(const JsonValue* headers, const JsonValue* metadata);
+bool parse_rfc3339_utc_ns(std::string_view ts, int64_t& out_ns);
+void append_trigger_record(std::vector<TriggerRecord>& records, TriggerRecord rec);
+
+enum class AutoEnrollDecision {
+    Ignore,
+    RecordOnly,
+    RecordSuspected,
+    AutoEnroll
+};
+
+struct TerminalRequestEvidence {
+    std::string entry_path;
+    std::string source_format;
+    std::string outcome;
+    int status_code = 0;
+    std::string error_message;
+    int after_auth_count = 0;
+    bool multi_auth_or_model_retry = false;
+    bool has_ws_upgrade_header = false;
+    bool observed_websocket_event = false;
+    bool has_emitted_stream_chunk = false;
+    std::string provider_type;
+    std::string auth_id;
+    std::string provider_key;
+    std::string resolved_model;
+    bool directory_epoch_matches = false;
+    int observed_turns = -1;
+    int entry_trigger_turns = 95;
+};
+
+AutoEnrollDecision evaluate_terminal_auto_enroll(const TerminalRequestEvidence& ev,
+                                                 std::string& out_status_label,
+                                                 std::string& out_reason);
+
+enum class CatalogRefreshVerdict {
+    AutoRecover,
+    PendingVerify,
+    RequireRestart
+};
+
+CatalogRefreshVerdict evaluate_catalog_hot_refresh(const ProviderCatalog& prev,
+                                                   const ProviderCatalog& next,
+                                                   const JsonValue& runtime_models);
+
+PersistedState migrate_legacy_config_to_state(const PluginConfig& legacy,
+                                              const ProviderCatalog* catalog);
+bool backfill_pending_legacy_state(PersistedState& state,
+                                   const ProviderCatalog& catalog);
+
 std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const PluginConfig& config,
+                                                                          const ProviderCatalog& catalog);
+std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const PersistedState& state,
                                                                           const ProviderCatalog& catalog);
 
 std::string new_rule_id();

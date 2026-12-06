@@ -2,43 +2,479 @@
 
 namespace xctf {
 inline constexpr char kPanelHtml[] = R"XCTFPANEL(<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>历史折叠</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>破除百限</title>
 <style>
 :root{color-scheme:light;--bg:#f5f6f8;--surface:#fff;--text:#242830;--muted:#67707d;--line:#dce2e8;--accent:#2f6fae;--danger:#b83f48;--warn:#8a6015;--soft:#edf3fa;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
-[data-theme=dark]{color-scheme:dark;--bg:#15171b;--surface:#1e2228;--text:#eef0f3;--muted:#aeb5c0;--line:#38404b;--accent:#70a7e3;--danger:#f08a91;--warn:#e2bc71;--soft:#263447}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}main{max-width:1160px;margin:0 auto;padding:32px 24px 60px}header{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:24px}h1{font-size:25px;letter-spacing:.02em;margin:0}h2{font-size:17px;margin:0 0 16px}p{margin:8px 0}.muted{color:var(--muted)}.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}button,input,select{font:inherit}button{cursor:pointer;border:1px solid var(--line);border-radius:7px;padding:8px 14px;background:var(--surface);color:var(--text)}button:hover:not(:disabled){border-color:var(--accent)}button.primary{background:var(--accent);color:var(--surface);border-color:var(--accent)}button.danger{color:var(--danger)}button:disabled{cursor:default;opacity:.5}input[type=password],input[type=number],select{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:9px 11px;max-width:100%}input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input[type=checkbox]{accent-color:var(--accent)}section{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:22px;margin-bottom:20px}.message{border-left:3px solid var(--accent);padding:10px 14px;margin-bottom:20px;background:var(--soft);white-space:pre-line}.message.error{border-color:var(--danger);color:var(--danger)}.message:empty{display:none}#directory-note{color:var(--warn);white-space:pre-line}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}th{color:var(--muted);font-weight:500;font-size:12px}th,td{border-bottom:1px solid var(--line);padding:13px 10px;vertical-align:top}td:first-child,th:first-child{padding-left:0}tbody tr:last-child td{border-bottom:0}td.actions-cell{white-space:nowrap}td.actions-cell button{padding:4px 10px}.provider-name{font-weight:600}.provider-detail{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.tag{display:inline-block;padding:2px 8px;border:1px solid var(--line);border-radius:5px;font-size:12px;margin:0 5px 5px 0;overflow-wrap:anywhere}.tag.invalid{color:var(--danger)}.status{font-size:12px;color:var(--muted)}.params{display:flex;flex-wrap:wrap;align-items:end;gap:16px}.field{display:grid;gap:6px}.field input[type=number]{width:160px}.maintenance{font-size:12px;color:var(--muted);margin-top:18px;border-top:1px solid var(--line);padding-top:14px}#empty{padding:30px 0;text-align:center;color:var(--muted)}#auth{display:flex;flex-wrap:wrap;align-items:end;gap:12px}#auth p{flex-basis:100%;font-size:12px}dialog{width:min(570px,calc(100% - 30px));padding:25px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--text)}dialog::backdrop{background:#0008}dialog select{width:100%}#model-options{max-height:290px;overflow:auto;border:1px solid var(--line);border-radius:7px;padding:10px 12px;margin:8px 0 14px}#model-options label{display:flex;align-items:start;gap:9px;padding:7px 0}#model-options small{display:block;color:var(--muted)}.dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}#dialog-message{color:var(--danger);white-space:pre-line}.enabled-row{display:flex;align-items:center;gap:8px;margin-top:15px}.login-state{font-size:12px;color:var(--muted)}[hidden]{display:none!important}@media(max-width:650px){main{padding:20px 14px}header{align-items:start;flex-direction:column}section{padding:16px}table{min-width:660px}.params{align-items:stretch}.field{flex:1}.params button{width:100%}.field input[type=number]{width:100%}}
-)XCTFPANEL"
-R"XCTFPANEL(</style></head><body><main>
-<header><div><h1>历史折叠</h1><p class="muted">按供应商与指定模型，折叠长对话中的早期历史。</p></div><div class="actions"><button id="add-rule" class="primary" disabled>添加规则</button><button id="refresh-providers" disabled>刷新供应商</button></div></header>
-<section id="auth"><label class="field">CPA 管理口令<input id="management-key" type="password" autocomplete="off" spellcheck="false" placeholder="输入本页的 CPA 管理口令"></label><button id="connect" class="primary">连接</button><span id="login-state" class="login-state">口令仅保留在当前页面内存中。</span><p class="muted">目标实例编号请在 CPA 的插件配置页独立核实填写；本页不显示或修改管理连接凭据。</p></section>
+[data-theme=dark]{color-scheme:dark;--bg:#15171b;--surface:#1e2228;--text:#eef0f3;--muted:#aeb5c0;--line:#38404b;--accent:#70a7e3;--danger:#f08a91;--warn:#e2bc71;--soft:#263447}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}main{max-width:1160px;margin:0 auto;padding:32px 24px 60px}header{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:24px}h1{font-size:25px;letter-spacing:.02em;margin:0}h2{font-size:17px;margin:0 0 14px}p{margin:8px 0}.muted{color:var(--muted)}.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}button,input,select{font:inherit}button{cursor:pointer;border:1px solid var(--line);border-radius:7px;padding:8px 14px;background:var(--surface);color:var(--text)}button:hover:not(:disabled){border-color:var(--accent)}button.primary{background:var(--accent);color:var(--surface);border-color:var(--accent)}button.danger{color:var(--danger)}button:disabled{cursor:default;opacity:.5}input[type=password],input[type=number],select{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:9px 11px;max-width:100%}input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input[type=checkbox]{accent-color:var(--accent)}section{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:22px;margin-bottom:20px}.message{border-left:3px solid var(--accent);padding:10px 14px;margin-bottom:20px;background:var(--soft);white-space:pre-line}.message.error{border-color:var(--danger);color:var(--danger)}.message:empty{display:none}.recover-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--warn);border-radius:8px;margin-bottom:20px;background:var(--soft)}#directory-note{color:var(--warn);white-space:pre-line}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}th{color:var(--muted);font-weight:500;font-size:12px}th,td{border-bottom:1px solid var(--line);padding:13px 10px;vertical-align:top}td:first-child,th:first-child{padding-left:0}tbody tr:last-child td{border-bottom:0}td.actions-cell{white-space:nowrap}td.actions-cell button{padding:4px 10px}.provider-name{font-weight:600}.provider-detail{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.tag{display:inline-block;padding:2px 8px;border:1px solid var(--line);border-radius:5px;font-size:12px;margin:0 5px 5px 0;overflow-wrap:anywhere}.tag.auto{border-color:var(--accent);color:var(--accent)}.tag.invalid{color:var(--danger)}.status{font-size:12px;color:var(--muted)}.params{display:flex;flex-wrap:wrap;align-items:end;gap:16px}.field{display:grid;gap:6px}.field input[type=number]{width:160px}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}.maintenance{font-size:12px;color:var(--muted);margin-top:18px;border-top:1px solid var(--line);padding-top:14px}#empty,#records-empty{padding:24px 0;text-align:center;color:var(--muted)}#auth{display:flex;flex-wrap:wrap;align-items:end;gap:12px}#auth p{flex-basis:100%;font-size:12px}dialog{width:min(570px,calc(100% - 30px));padding:25px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--text)}dialog::backdrop{background:#0008}dialog select{width:100%}#model-options{max-height:290px;overflow:auto;border:1px solid var(--line);border-radius:7px;padding:10px 12px;margin:8px 0 14px}#model-options label{display:flex;align-items:start;gap:9px;padding:7px 0}#model-options small{display:block;color:var(--muted)}.dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}#dialog-message{color:var(--danger);white-space:pre-line}.enabled-row{display:flex;align-items:center;gap:8px;margin-top:15px}.login-state{font-size:12px;color:var(--muted)}[hidden]{display:none!important}
+</style></head><body><main>
+<header><div><h1>破除百限</h1><p class="muted">安装即用：自动折叠超长对话早期历史，触限自动收录站点与模型（保留尾部消息与工具上下文）。</p></div><div class="actions"><button id="add-rule" class="primary" disabled>添加生效站点</button><button id="refresh-providers" disabled>刷新供应商</button><button id="clear-auth" class="danger">清除口令</button></div></header>
+<section id="auth"><label class="field">CPA 管理口令<input id="management-key" type="password" autocomplete="off" spellcheck="false" placeholder="输入当前站点的 CPA 管理口令"></label><button id="connect" class="primary">验证并记忆口令</button><span id="login-state" class="login-state">正在检查浏览器隔离存储...</span><p class="muted">首次手填验证通过后仅保存在本插件当前站点的隔离存储中，不读取也不影响 CPA 主面板登录态。</p></section>
 <div id="message" class="message" role="status" aria-live="polite"></div>
-<section><h2>折叠规则</h2><p id="directory-note"></p><div class="table-wrap"><table><thead><tr><th>供应商</th><th>已选模型</th><th>启用 / 运行状态</th><th>操作</th></tr></thead><tbody id="rules"></tbody></table></div><div id="empty">连接后查看规则。</div><p class="maintenance">修改供应商、模型或别名前，请先停用对应规则，并确认显示“运行中已停用”。未确认时请勿修改 CPA 配置。宿主重载后规则会暂停；无法确认应用时请受控重启 CPA，确认目录就绪后再手动启用。普通模型与字面带括号模型共用别名等无法识别的请求会原样透传，可能不折叠。</p></section>
-<section><h2>全局参数</h2><div class="params"><label class="field">触发轮数<input id="trigger-turns" type="number" min="2" step="1" value="95" disabled></label><label class="field">保留轮数<input id="keep-turns" type="number" min="1" step="1" value="40" disabled></label><button id="save-params" class="primary" disabled>保存参数</button></div><p class="muted">所有规则使用相同轮数。保留轮数必须小于触发轮数。</p></section>
-<dialog id="rule-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title">添加规则</h2><label class="field">供应商<select id="provider-select"></select></label><p class="muted">模型多选：实际名称及配置别名</p><div id="model-options"></div><label class="enabled-row"><input id="rule-enabled" type="checkbox" checked>启用此规则</label><p id="dialog-message" role="alert"></p><div class="dialog-actions"><button id="cancel-rule">取消</button><button id="save-rule" class="primary">保存</button></div></dialog>
+<div id="recover-bar" class="recover-bar" hidden><span id="recover-text"></span><button id="btn-save-memory" class="primary">确认保存至磁盘</button><button id="btn-reload-disk">刷新采用磁盘最新状态</button></div>
+<section><h2>已配置折叠的供应商</h2><p id="directory-note"></p><div class="table-wrap"><table><thead><tr><th>供应商</th><th>已选模型</th><th>启用 / 运行状态</th><th>操作</th></tr></thead><tbody id="rules"></tbody></table></div><div id="empty">验证口令后查看已配置站点。</div><p class="maintenance">修改供应商、模型或别名前，请先停用对应站点规则。无法证实的热变更或删除未确认将保持暂停直至受控重启。</p></section>
+<section><h2>折叠触发设置</h2><div class="params"><label class="field">触发轮数<input id="trigger-turns" type="number" min="2" step="1" value="95" disabled></label><label class="field">保留轮数<input id="keep-turns" type="number" min="1" step="1" value="40" disabled></label><button id="save-params" class="primary" disabled>保存参数</button><label class="enabled-row"><input id="auto-enroll-toggle" type="checkbox" checked disabled>触发自动收录（触限 400 自动加入并启用）</label></div><p class="muted">默认 95 轮触发、保留 40 轮。关闭自动收录仅停止自动改规则，不影响已有启用站点。</p></section>
+<section><div class="section-head"><h2>触发记录（最近 50 条）</h2><button id="clear-records" disabled>清空记录</button></div><div class="table-wrap"><table><thead><tr><th>站点 / 模型</th><th>入口</th><th>处理状态</th><th>次数</th></tr></thead><tbody id="records"></tbody></table></div><div id="records-empty">暂无触发记录。</div></section>
+<dialog id="rule-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title">添加生效站点</h2><label class="field">供应商<select id="provider-select"></select></label><p class="muted">模型多选（实际名称与配置别名）</p><div id="model-options"></div><label class="enabled-row"><input id="rule-enabled" type="checkbox" checked>启用此站点折叠</label><p id="dialog-message" role="alert"></p><div class="dialog-actions"><button id="cancel-rule">取消</button><button id="save-rule" class="primary">保存</button></div></dialog>
 )XCTFPANEL"
 R"XCTFPANEL(</main><script>
 'use strict';
-const $=id=>document.getElementById(id);let token='',state=null,busy=false,editing=null;
-const statusLabels={active:'运行中已启用',disabled:'运行中已停用',pending_provider:'待选择供应商',pending_models:'待选择模型',invalid_provider:'供应商已失效',invalid_models:'模型已失效',paused:'已暂停，等待确认'};
-const directoryLabels={ready:'目录已就绪。',refreshing:'目录刷新或配置应用确认中，规则暂时透传。',restart_required:'目录已改变，等待受控重启确认。请保持相关规则停用，重启并核对目录后再手动启用。',missing_instance:'缺少目标 CPA 实例编号：请在 CPA 插件配置页独立核实填写。后台未连接。',identity_locked:'实例校验不匹配或鉴权失败，后续读写已停止。请在 CPA 插件配置页修正；刷新不会自动重试。',connection_not_configured:'管理连接无效，请在 CPA 插件配置页核对地址、口令与目标实例编号。',verifying:'正在校验管理连接。',stopped:'插件已停止。'};
-function theme(){let value='';try{if(window.parent!==window)value=window.parent.document.documentElement.getAttribute('data-theme')||'';}catch{}document.documentElement.dataset.theme=(value==='dark'||value==='white')?value:matchMedia('(prefers-color-scheme:dark)').matches?'dark':'white';}theme();matchMedia('(prefers-color-scheme:dark)').addEventListener('change',theme);
-function tell(text,error=false){$('message').textContent=text||'';$('message').classList.toggle('error',error);}
-function node(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;}
-function blocked(){return !state||['missing_instance','identity_locked','connection_not_configured','stopped'].includes(state.directory_status);}
-function frozen(){return state&&['unknown','written_pending'].includes(state.save?.status);}
-function controls(){const no=busy||!token;const pending=no||blocked()||!state?.migrated||frozen();$('add-rule').disabled=pending||state?.directory_status!=='ready';$('refresh-providers').disabled=no||blocked();$('save-params').disabled=pending;for(const id of ['trigger-turns','keep-turns'])$(id).disabled=pending;for(const b of document.querySelectorAll('[data-edit],[data-delete],[data-toggle]'))b.disabled=pending;}
+const API='/v0/management/plugins/xingchi-turn-fold';
+const DB_NAME='xctf-auth-db';
+const STORE='kv';
+const $=id=>document.getElementById(id);
+
+let db=null;
+let storageAvailable=false;
+let pageAuthEpoch=0;
+let memSession=null; // { token, revokeEpoch, pageEpoch } or { token, pageEpoch } in memory-only mode
+let state=null;
+let busy=false;
+let editing=null;
+
+function setMsg(text,isErr){const el=$('message');el.textContent=text||'';el.className='message'+(isErr?' error':'');}
+function setLoginState(text){$('login-state').textContent=text||'';}
+
+function normalizeCtrl(raw){
+  if(!raw||typeof raw!=='object')return {revoke_epoch:0n,reuse_paused:false,verified_token:''};
+  const ep=typeof raw.revoke_epoch==='bigint'?raw.revoke_epoch:(typeof raw.revoke_epoch==='number'?BigInt(raw.revoke_epoch):0n);
+  return {revoke_epoch:ep,reuse_paused:Boolean(raw.reuse_paused),verified_token:typeof raw.verified_token==='string'?raw.verified_token:''};
+}
+
+function enterMemoryOnlyMode(reason){
+  storageAvailable=false;
+  db=null;
+  memSession=null;
+  pageAuthEpoch++;
+  setLoginState(reason||'浏览器存储不可用，口令仅保留在本页内存（刷新失效）。');
+}
+
+function initStorage(){
+  return new Promise(resolve=>{
+    if(typeof indexedDB==='undefined'){enterMemoryOnlyMode();resolve(false);return;}
+    let req;
+    try{req=indexedDB.open(DB_NAME,1);}catch(_){enterMemoryOnlyMode();resolve(false);return;}
+    req.onupgradeneeded=()=>{const d=req.result;if(!d.objectStoreNames.contains(STORE))d.createObjectStore(STORE);};
+    req.onerror=()=>{enterMemoryOnlyMode();resolve(false);};
+    req.onsuccess=()=>{
+      const opened=req.result;
+      try{
+        const tx=opened.transaction(STORE,'readwrite');
+        const st=tx.objectStore(STORE);
+        const probeVal='probe-'+Date.now();
+        st.put(probeVal,'__probe__');
+        const g=st.get('__probe__');
+        let matched=false;
+        g.onsuccess=()=>{matched=(g.result===probeVal);st.delete('__probe__');};
+        tx.oncomplete=()=>{
+          if(matched){db=opened;storageAvailable=true;setLoginState('同源隔离存储已就绪。');resolve(true);}
+          else{opened.close();enterMemoryOnlyMode();resolve(false);}
+        };
+        tx.onerror=()=>{opened.close();enterMemoryOnlyMode();resolve(false);};
+        tx.onabort=()=>{opened.close();enterMemoryOnlyMode();resolve(false);};
+      }catch(_){opened.close();enterMemoryOnlyMode();resolve(false);}
+    };
+  });
+}
+
+function buildFetchInit(token,init){
+  const headers=Object.assign({'Authorization':'Bearer '+token},init&&init.headers?init.headers:{});
+  return Object.assign({method:'GET',cache:'no-store',redirect:'error'},init||{},{headers});
+}
+
+async function handleAuthFailure(snapRevokeEpoch,snapPageEpoch){
+  if(!storageAvailable||!db){
+    if(snapPageEpoch===pageAuthEpoch){memSession=null;pageAuthEpoch++;}
+    return;
+  }
+  return new Promise(resolve=>{
+    try{
+      const tx=db.transaction(STORE,'readwrite');
+      const st=tx.objectStore(STORE);
+      let updated=false;
+      const g=st.get('ctrl');
+      g.onsuccess=()=>{
+        const cur=normalizeCtrl(g.result);
+        if(cur.revoke_epoch===snapRevokeEpoch){
+          updated=true;
+          if(snapPageEpoch===pageAuthEpoch){memSession=null;pageAuthEpoch++;}
+          st.put({revoke_epoch:cur.revoke_epoch+1n,reuse_paused:true,verified_token:''},'ctrl');
+        }else if(snapPageEpoch===pageAuthEpoch){
+          memSession=null;
+        }
+      };
+      tx.oncomplete=()=>{if(updated)setLoginState('口令已失效，已自动清除共享记忆，请重新手填验证。');resolve();};
+      tx.onerror=()=>{enterMemoryOnlyMode('本页已停发，未能确认清除其他标签页共享口令');resolve();};
+      tx.onabort=()=>{enterMemoryOnlyMode('本页已停发，未能确认清除其他标签页共享口令');resolve();};
+    }catch(_){enterMemoryOnlyMode('本页已停发，未能确认清除其他标签页共享口令');resolve();}
+  });
+}
+
+// 普通接口请求：在单次 IndexedDB readwrite 事务 get('ctrl').onsuccess 同步帧内取值校验并立即发起 fetch（消除 TOCTOU）
+function dispatchStoredAuthFetch(url,init){
+  if(!storageAvailable||!db){
+    const snapPage=pageAuthEpoch;
+    if(!memSession||!memSession.token||memSession.pageEpoch!==snapPage)return Promise.resolve({aborted:true,reason:'no_token'});
+    const p=fetch(url,buildFetchInit(memSession.token,init));
+    return p.then(async res=>{
+      if(res.status===401||res.status===403){await handleAuthFailure(0n,snapPage);return {aborted:true,status:res.status};}
+      if(snapPage!==pageAuthEpoch)return {aborted:true,stale:true};
+      return {ok:res.ok,status:res.status,res};
+    });
+  }
+  return new Promise(resolve=>{
+    const intentPage=pageAuthEpoch;
+    let fetchPromise=null;
+    let snap=null;
+    let ctrlAbort=new AbortController();
+    let tx;
+    try{tx=db.transaction(STORE,'readwrite');}catch(_){enterMemoryOnlyMode();resolve({aborted:true,reason:'idb_err'});return;}
+    const g=tx.objectStore(STORE).get('ctrl');
+    g.onsuccess=()=>{
+      if(intentPage!==pageAuthEpoch)return;
+      const cur=normalizeCtrl(g.result);
+      if(cur.reuse_paused)return;
+      let tok=cur.verified_token;
+      if(!tok&&memSession&&memSession.token&&memSession.revokeEpoch===cur.revoke_epoch&&memSession.pageEpoch===pageAuthEpoch){
+        tok=memSession.token;
+      }
+      if(!tok)return;
+      snap={revoke_epoch:cur.revoke_epoch,page_epoch:pageAuthEpoch};
+      const merged=buildFetchInit(tok,Object.assign({},init||{},{signal:ctrlAbort.signal}));
+      fetchPromise=fetch(url,merged);
+    };
+    tx.oncomplete=()=>{
+      if(!fetchPromise||!snap){resolve({aborted:true,reason:'no_token'});return;}
+      fetchPromise.then(async res=>{
+        if(res.status===401||res.status===403){
+          await handleAuthFailure(snap.revoke_epoch,snap.page_epoch);
+          resolve({aborted:true,status:res.status});
+          return;
+        }
+        if(snap.page_epoch!==pageAuthEpoch){resolve({aborted:true,stale:true});return;}
+        resolve({ok:res.ok,status:res.status,res,snap});
+      }).catch(err=>resolve({aborted:true,error:String(err)}));
+    };
+    tx.onabort=()=>{try{ctrlAbort.abort();}catch(_){}resolve({aborted:true,reason:'tx_abort'});};
+    tx.onerror=()=>{try{ctrlAbort.abort();}catch(_){}resolve({aborted:true,reason:'tx_error'});};
+  });
+}
+
+// 显式手填验证：允许在 reuse_paused 下执行，成功 200 在新短 readwrite 事务核对双代次并原子推进 E+1n
+function verifyAndConnect(inputKey){
+  const key=(inputKey||'').trim();
+  if(!key){setMsg('请输入当前站点的 CPA 管理口令。',true);return Promise.resolve(false);}
+  const startPageEpoch=++pageAuthEpoch;
+  if(!storageAvailable||!db){
+    return fetch(API+'/state',buildFetchInit(key)).then(async res=>{
+      if(startPageEpoch!==pageAuthEpoch)return false;
+      if(res.status===401||res.status===403){setMsg('管理口令无效（'+res.status+'）。',true);return false;}
+      if(!res.ok){setMsg('连接失败（HTTP '+res.status+'）。',true);return false;}
+      const data=await res.json();
+      if(startPageEpoch!==pageAuthEpoch)return false;
+      memSession={token:key,pageEpoch:startPageEpoch};
+      $('management-key').value='';
+      setLoginState('已验证（仅本页内存有效）。');
+      await onStateLoaded(data);
+      return true;
+    }).catch(e=>{setMsg('连接异常：'+e,true);return false;});
+  }
+  return new Promise(resolve=>{
+    let fetchPromise=null;
+    let startRevokeEpoch=0n;
+    let tx;
+    try{tx=db.transaction(STORE,'readwrite');}catch(_){enterMemoryOnlyMode();resolve(false);return;}
+    const g=tx.objectStore(STORE).get('ctrl');
+    g.onsuccess=()=>{
+      if(startPageEpoch!==pageAuthEpoch)return;
+      const cur=normalizeCtrl(g.result);
+      startRevokeEpoch=cur.revoke_epoch;
+      fetchPromise=fetch(API+'/state',buildFetchInit(key));
+    };
+    tx.oncomplete=()=>{
+      if(!fetchPromise){resolve(false);return;}
+      fetchPromise.then(async res=>{
+        if(res.status===401||res.status===403){
+          await handleAuthFailure(startRevokeEpoch,startPageEpoch);
+          setMsg('管理口令无效（'+res.status+'）。',true);
+          resolve(false);
+          return;
+        }
+        if(!res.ok){setMsg('连接失败（HTTP '+res.status+'）。',true);resolve(false);return;}
+        const data=await res.json();
+        if(startPageEpoch!==pageAuthEpoch){resolve(false);return;}
+        const committed=await new Promise(res2=>{
+          try{
+            const wtx=db.transaction(STORE,'readwrite');
+            const st=wtx.objectStore(STORE);
+            let nextEpoch=0n;
+            let didWrite=false;
+            const wg=st.get('ctrl');
+            wg.onsuccess=()=>{
+              const cur=normalizeCtrl(wg.result);
+              if(cur.revoke_epoch===startRevokeEpoch&&pageAuthEpoch===startPageEpoch){
+                nextEpoch=cur.revoke_epoch+1n;
+                didWrite=true;
+                st.put({revoke_epoch:nextEpoch,reuse_paused:false,verified_token:key},'ctrl');
+              }
+            };
+            wtx.oncomplete=()=>{
+              if(didWrite&&pageAuthEpoch===startPageEpoch){
+                memSession={token:key,revokeEpoch:nextEpoch,pageEpoch:startPageEpoch};
+                res2(true);
+              }else res2(false);
+            };
+            wtx.onerror=()=>res2(false);
+            wtx.onabort=()=>res2(false);
+          }catch(_){res2(false);}
+        });
+        if(!committed){resolve(false);return;}
+        $('management-key').value='';
+        setLoginState('口令已验证并记忆在当前站点隔离存储中（刷新免重输）。');
+        await onStateLoaded(data);
+        resolve(true);
+      }).catch(e=>{setMsg('连接异常：'+e,true);resolve(false);});
+    };
+    tx.onerror=()=>resolve(false);
+    tx.onabort=()=>resolve(false);
+  });
+}
+
+function clearAuth(){
+  pageAuthEpoch++;
+  memSession=null;
+  state=null;
+  render();
+  if(!storageAvailable||!db){setLoginState('已清除本页口令。');setMsg('已清除口令。',false);return Promise.resolve();}
+  return new Promise(resolve=>{
+    try{
+      const tx=db.transaction(STORE,'readwrite');
+      const st=tx.objectStore(STORE);
+      const g=st.get('ctrl');
+      g.onsuccess=()=>{
+        const cur=normalizeCtrl(g.result);
+        st.put({revoke_epoch:cur.revoke_epoch+1n,reuse_paused:true,verified_token:''},'ctrl');
+      };
+      tx.oncomplete=()=>{setLoginState('已清除口令（同源其他标签页同步停发，不影响主面板）。');setMsg('已清除口令。',false);resolve();};
+      tx.onerror=()=>{enterMemoryOnlyMode('本页已停发，未能确认清除其他标签页共享口令');resolve();};
+      tx.onabort=()=>{enterMemoryOnlyMode('本页已停发，未能确认清除其他标签页共享口令');resolve();};
+    }catch(_){enterMemoryOnlyMode('本页已停发，未能确认清除其他标签页共享口令');resolve();}
+  });
+}
+
+async function apiJson(method,subpath,bodyObj){
+  const init={method};
+  if(bodyObj!==undefined){init.headers={'Content-Type':'application/json'};init.body=JSON.stringify(bodyObj);}
+  const r=await dispatchStoredAuthFetch(API+subpath,init);
+  if(r.aborted){
+    if(r.status===401||r.status===403)setMsg('口令已失效，请重新验证。',true);
+    return null;
+  }
+  const data=await r.res.json().catch(()=>({}));
+  if(r.status===409){
+    if(data&&data.ui_revision)state=data;
+    render();
+    setMsg('页面状态已过期或存在磁盘冲突（409），已刷新最新状态，请确认后重试。',true);
+    return null;
+  }
+  if(!r.ok){setMsg((data&&data.error)||('请求失败：HTTP '+r.status),true);return null;}
+  return data;
+}
+
+async function tryBrowserCatalogFallback(s){
+  if(!s||!s.needs_browser_catalog_fallback||s.directory_status==='non_file_mode')return;
+  const snapEpoch=s.catalog_epoch;
+  const y=await dispatchStoredAuthFetch('/v8/management/config.yaml',{method:'GET'});
+  if(y.aborted||!y.ok)return;
+  const yamlText=await y.res.text();
+  const synced=await apiJson('POST','/catalog-sync',{catalog_epoch:snapEpoch,config_yaml:yamlText});
+  if(synced){state=synced;render();}
+}
+
+async function onStateLoaded(data){
+  state=data;
+  render();
+  if(state&&state.needs_browser_catalog_fallback&&state.directory_status!=='non_file_mode'){
+    await tryBrowserCatalogFallback(state);
+  }
+}
+
+async function loadState(){
+  const data=await apiJson('GET','/state');
+  if(data)await onStateLoaded(data);
+}
+
+function render(){
 )XCTFPANEL"
-R"XCTFPANEL(function render(next){state=next;$('directory-note').textContent=directoryLabels[next.directory_status]||'目录尚未确认，规则暂时透传。';$('trigger-turns').value=String(next.params.trigger_turns);$('keep-turns').value=String(next.params.keep_turns);$('rules').replaceChildren();$('empty').hidden=next.rules.length>0;$('empty').textContent='暂无规则。请添加供应商并明确选择模型。';for(const rule of next.rules){const tr=node('tr');const provider=next.providers.find(p=>p.provider_key===rule.provider_key);const a=node('td');a.append(node('div',rule.pending_provider?'待选择供应商':(provider?.display_name||rule.provider_name||'供应商已失效'),'provider-name'));a.append(node('div',[provider?.provider_type||rule.provider_type,provider?.base_url||rule.base_url].filter(Boolean).join(' · '),'provider-detail'));if(rule.legacy_auth_ids?.length)a.append(node('div',rule.legacy_auth_ids.join('、'),'provider-detail'));const b=node('td');if(!rule.models.length)b.append(node('span','待选择模型','tag'));for(const name of rule.models){const model=provider?.models.find(m=>m.name===name);b.append(node('span',name+(model?.aliases?.length?'（'+model.aliases.join('、')+'）':'')+(!model||model.available===false?' · 已失效':''),'tag'+(!model||model.available===false?' invalid':'')));}const c=node('td');const label=node('label');const toggle=document.createElement('input');toggle.type='checkbox';toggle.checked=rule.enabled;toggle.dataset.toggle=rule.id;toggle.setAttribute('aria-label','启用 '+(rule.provider_name||'待选择供应商'));toggle.addEventListener('change',async()=>{const candidate={...rule,enabled:toggle.checked};toggle.checked=rule.enabled;if(candidate.enabled&&(next.directory_status!=='ready'||rule.status.startsWith('pending')||rule.status.startsWith('invalid'))){tell('请先编辑并选择有效供应商与模型，确认目录就绪。',true);return;}await mutate('PUT','/rules',{rule:candidate},'规则已保存');});label.append(toggle,document.createTextNode(' 启用'));c.append(label,node('div',statusLabels[rule.runtime_status]||rule.runtime_status,'status'));const d=node('td',undefined,'actions-cell');const edit=node('button','编辑');edit.dataset.edit=rule.id;edit.addEventListener('click',()=>open(rule));const del=node('button','删除','danger');del.dataset.delete=rule.id;del.addEventListener('click',async()=>{if(confirm('删除这条折叠规则？'))await mutate('DELETE','/rules',{id:rule.id},'规则已删除');});d.append(edit,document.createTextNode(' '),del);tr.append(a,b,c,d);$('rules').append(tr);}controls();}
-async function api(method,suffix,body){const r=await fetch('/v0/management/plugins/xingchi-turn-fold'+suffix,{method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,cache:'no-store',redirect:'error'});if(r.status===401||r.status===403){token='';$('management-key').value='';$('login-state').textContent='认证已停止，请重新输入口令。';controls();throw Error('认证失败，已停止请求，请核对口令。');}let data;try{data=await r.json();}catch{throw Error('CPA 返回了无法读取的响应。');}if(!r.ok){if(data.params&&data.rules)render(data);throw Error(data.error||'请求失败，请核对后重试。');}return data;}
-async function mutate(method,suffix,body,success){if(!state||busy)return false;busy=true;controls();try{let next=await api(method,suffix,{revision:state.revision,...body});render(next);if(next.save?.status==='written_pending'){next=await api('GET','/state');render(next);}if(next.save?.status==='unknown'){tell('结果未知，请先刷新核对；再次写入已冻结。',true);return false;}tell(next.save?.message||success);return true;}catch(e){tell(e.message,true);return false;}finally{busy=false;controls();}}
-async function connect(){if(busy)return;const key=$('management-key').value.trim();if(!key){tell('请输入本页的 CPA 管理口令。',true);return;}token=key;$('management-key').value='';busy=true;controls();try{render(await api('GET','/state'));$('login-state').textContent='当前页面已连接，关闭页面后口令不会保留。';tell('已读取规则。');}catch(e){tell(e.message,true);}finally{busy=false;controls();}}
-)XCTFPANEL"
-R"XCTFPANEL(function options(providerKey,initial=[]){$('model-options').replaceChildren();const p=state.providers.find(p=>p.provider_key===providerKey);if(!p){$('model-options').append(node('p','请选择供应商。','muted'));return;}const selected=new Set(initial);const names=new Set(p.models.map(m=>m.name));const models=[...p.models.filter(m=>m.available!==false||selected.has(m.name)).map(m=>({...m,invalid:m.available===false})),...initial.filter(m=>!names.has(m)).map(name=>({name,aliases:[],invalid:true}))];if(!models.length)$('model-options').append(node('p','当前供应商未配置明确模型，请先在 CPA 配置模型。可保存为待选择模型，但不能启用。','muted'));for(const m of models){const label=node('label');const input=document.createElement('input');input.type='checkbox';input.value=m.name;input.checked=selected.has(m.name);const text=node('span',m.name+(m.invalid?' · 已失效':''));if(m.aliases.length)text.append(node('small','别名：'+m.aliases.join('、')));label.append(input,text);$('model-options').append(label);}}
-function open(rule){editing=rule?{...rule,models:[...rule.models]}:null;$('dialog-title').textContent=rule?'编辑规则':'添加规则';$('dialog-message').textContent='';$('provider-select').replaceChildren();const placeholder=node('option','请选择供应商');placeholder.value='';$('provider-select').append(placeholder);if(rule?.provider_key&&!state.providers.some(p=>p.provider_key===rule.provider_key)){const missing=node('option',(rule.provider_name||'原供应商')+' · 供应商已失效');missing.value=rule.provider_key;$('provider-select').append(missing);}for(const p of state.providers){const opt=node('option',p.display_name+' · '+p.provider_type+(p.prefix?' · '+p.prefix:'')+' · '+p.base_url+(p.ambiguous?' · 身份不明确':''));opt.value=p.provider_key;opt.disabled=p.ambiguous;$('provider-select').append(opt);}$('provider-select').value=rule?.provider_key||'';$('rule-enabled').checked=rule?rule.enabled:true;options($('provider-select').value,rule?.models||[]);$('rule-dialog').showModal();}
-$('provider-select').addEventListener('change',()=>{options($('provider-select').value,[]);$('dialog-message').textContent='';});
-$('cancel-rule').addEventListener('click',()=>{$('rule-dialog').close();editing=null;});
-$('save-rule').addEventListener('click',async()=>{if(busy)return;const provider=$('provider-select').value;const models=Array.from(document.querySelectorAll('#model-options input:checked')).map(e=>e.value);const enabled=$('rule-enabled').checked;if(!provider){$('dialog-message').textContent='请选择供应商。';return;}if(enabled&&!models.length){$('dialog-message').textContent='请至少选择一个模型；空选模型不能启用。';return;}const rule={...(editing||{}),provider_key:provider,models,enabled};const saved=await mutate(editing?'PUT':'POST','/rules',{rule},'规则已保存');if(saved){$('rule-dialog').close();editing=null;}else $('dialog-message').textContent=$('message').textContent;});
-$('add-rule').addEventListener('click',()=>open(null));$('connect').addEventListener('click',connect);
-$('refresh-providers').addEventListener('click',async()=>{if(busy||!token)return;busy=true;controls();try{render(await api('POST','/refresh'));tell(state.save?.message||'供应商已刷新。');}catch(e){tell(e.message,true);}finally{busy=false;controls();}});
-$('save-params').addEventListener('click',async()=>{const trigger=Number($('trigger-turns').value),keep=Number($('keep-turns').value);if(!Number.isSafeInteger(trigger)||!Number.isSafeInteger(keep)||trigger<2||keep<1||keep>=trigger){tell('触发轮数至少为 2，保留轮数至少为 1 且小于触发轮数，均须为整数。',true);return;}await mutate('PUT','/params',{trigger_turns:trigger,keep_turns:keep},'参数已保存');});
+R"XCTFPANEL(  const connected=Boolean(state);
+  $('add-rule').disabled=!connected||busy;
+  $('refresh-providers').disabled=!connected||busy;
+  $('trigger-turns').disabled=!connected||busy;
+  $('keep-turns').disabled=!connected||busy;
+  $('save-params').disabled=!connected||busy;
+  $('auto-enroll-toggle').disabled=!connected||busy;
+  $('clear-records').disabled=!connected||busy;
+
+  const rbar=$('recover-bar');
+  if(connected&&(state.write_failed||state.handover_unconfirmed||state.disk_conflict)){
+    rbar.hidden=false;
+    $('recover-text').textContent=state.save_warning||'存在未落盘或磁盘冲突状态，请确认处理。';
+    $('btn-save-memory').hidden=Boolean(state.disk_conflict);
+  }else{
+    rbar.hidden=true;
+  }
+
+  $('directory-note').textContent=connected?(state.directory_message||''):'';
+  const tbody=$('rules');
+  tbody.innerHTML='';
+  const rules=connected&&Array.isArray(state.rules)?state.rules:[];
+  $('empty').hidden=!connected||rules.length>0;
+  for(const rule of rules){
+    const tr=document.createElement('tr');
+    const tdProv=document.createElement('td');
+    const pn=document.createElement('div');pn.className='provider-name';
+    pn.textContent=rule.provider_name||(rule.pending_provider?'待选择供应商':'未知供应商');
+    tdProv.appendChild(pn);
+    if(rule.base_url){const pd=document.createElement('div');pd.className='provider-detail';pd.textContent=rule.base_url;tdProv.appendChild(pd);}
+    if(rule.auto_enrolled){const b=document.createElement('span');b.className='tag auto';b.textContent='自动收录';tdProv.appendChild(b);}
+    tr.appendChild(tdProv);
+
+    const tdModels=document.createElement('td');
+    const models=Array.isArray(rule.models)?rule.models:[];
+    if(models.length===0){const t=document.createElement('span');t.className='tag invalid';t.textContent='待选择模型';tdModels.appendChild(t);}
+    for(const m of models){const t=document.createElement('span');t.className='tag';t.textContent=m;tdModels.appendChild(t);}
+    tr.appendChild(tdModels);
+
+    const tdStat=document.createElement('td');
+    const chk=document.createElement('input');chk.type='checkbox';chk.checked=Boolean(rule.enabled);chk.disabled=busy;
+    chk.onchange=()=>toggleRule(rule,chk.checked);
+    tdStat.appendChild(chk);
+    const st=document.createElement('span');st.className='status';
+    let label=rule.enabled?'已启用':'已停用';
+    if(rule.status==='provider_invalid')label='供应商已失效';
+    else if(rule.status==='model_invalid')label='模型已失效';
+    else if(rule.pending_provider)label='待选择供应商';
+    st.textContent=' '+label;
+    tdStat.appendChild(st);
+    tr.appendChild(tdStat);
+
+    const tdAct=document.createElement('td');tdAct.className='actions-cell';
+    const bEdit=document.createElement('button');bEdit.textContent='修改模型';bEdit.onclick=()=>openDialog(rule);
+    const bDel=document.createElement('button');bDel.className='danger';bDel.textContent='删除';bDel.onclick=()=>deleteRule(rule.id);
+    tdAct.appendChild(bEdit);tdAct.appendChild(document.createTextNode(' '));tdAct.appendChild(bDel);
+    tr.appendChild(tdAct);
+    tbody.appendChild(tr);
+  }
+
+  if(connected&&state.params){
+    $('trigger-turns').value=state.params.trigger_turns||95;
+    $('keep-turns').value=state.params.keep_turns||40;
+    $('auto-enroll-toggle').checked=Boolean(state.auto_enroll_enabled);
+  }
+
+  const rbody=$('records');
+  rbody.innerHTML='';
+  const recs=connected&&Array.isArray(state.records)?state.records:[];
+  $('records-empty').hidden=recs.length>0;
+  for(const rec of recs){
+    const tr=document.createElement('tr');
+    const c1=document.createElement('td');c1.textContent=(rec.provider_name||'未归属站点')+' / '+(rec.model||'-');
+    const c2=document.createElement('td');c2.textContent=rec.entry_path||'-';
+    const c3=document.createElement('td');c3.textContent=rec.status_label||'';
+    const c4=document.createElement('td');c4.textContent=String(rec.count||1);
+    tr.appendChild(c1);tr.appendChild(c2);tr.appendChild(c3);tr.appendChild(c4);
+    rbody.appendChild(tr);
+  }
+}
+
+function openDialog(rule){
+  editing=rule||null;
+  $('dialog-title').textContent=editing?'修改生效模型':'添加生效站点';
+  $('dialog-message').textContent='';
+  const sel=$('provider-select');
+  sel.innerHTML='';
+  const providers=(state&&Array.isArray(state.providers))?state.providers:[];
+  for(const p of providers){
+    const opt=document.createElement('option');
+    opt.value=p.provider_key;
+    opt.textContent=(p.provider_name||p.provider_type)+(p.base_url?' ('+p.base_url+')':'');
+    if(editing&&editing.provider_key===p.provider_key)opt.selected=true;
+    sel.appendChild(opt);
+  }
+  $('rule-enabled').checked=editing?Boolean(editing.enabled):true;
+  renderModelOptions();
+  $('rule-dialog').showModal();
+}
+
+function renderModelOptions(){
+  const box=$('model-options');
+  box.innerHTML='';
+  const pkey=$('provider-select').value;
+  const prov=(state&&state.providers||[]).find(p=>p.provider_key===pkey);
+  const chosen=new Set(editing&&editing.provider_key===pkey&&Array.isArray(editing.models)?editing.models:[]);
+  const models=prov&&Array.isArray(prov.models)?prov.models:[];
+  for(const m of models){
+    const name=typeof m==='string'?m:m.name;
+    const lbl=document.createElement('label');
+    const cb=document.createElement('input');cb.type='checkbox';cb.value=name;cb.checked=chosen.has(name);
+    lbl.appendChild(cb);
+    const sp=document.createElement('span');sp.textContent=name;
+    if(m.aliases&&m.aliases.length){const sm=document.createElement('small');sm.textContent='别名: '+m.aliases.join(', ');sp.appendChild(sm);}
+    lbl.appendChild(sp);
+    box.appendChild(lbl);
+  }
+}
+
+async function saveDialog(){
+  const pkey=$('provider-select').value;
+  const models=[...$('model-options').querySelectorAll('input:checked')].map(x=>x.value);
+  const enabled=$('rule-enabled').checked;
+  const rule={id:editing?editing.id:'',provider_key:pkey,models,enabled};
+  const data=await apiJson(editing?'PUT':'POST','/rules',{ui_revision:state.ui_revision,rule});
+  if(data){$('rule-dialog').close();await onStateLoaded(data);setMsg('已保存站点配置。',false);}
+}
+
+async function toggleRule(rule,enabled){
+  const data=await apiJson('PUT','/rules',{ui_revision:state.ui_revision,rule:Object.assign({},rule,{enabled})});
+  if(data)await onStateLoaded(data);
+}
+
+async function deleteRule(id){
+  const data=await apiJson('DELETE','/rules',{ui_revision:state.ui_revision,id});
+  if(data){await onStateLoaded(data);setMsg('已删除规则。',false);}
+}
+
+$('connect').onclick=()=>verifyAndConnect($('management-key').value);
+$('clear-auth').onclick=()=>clearAuth();
+$('add-rule').onclick=()=>openDialog(null);
+$('cancel-rule').onclick=()=>$('rule-dialog').close();
+$('save-rule').onclick=()=>saveDialog();
+$('provider-select').onchange=()=>renderModelOptions();
+$('refresh-providers').onclick=async()=>{const d=await apiJson('POST','/refresh');if(d){await onStateLoaded(d);setMsg('已刷新供应商目录。',false);}};
+$('save-params').onclick=async()=>{
+  const d=await apiJson('PUT','/params',{ui_revision:state.ui_revision,trigger_turns:Number($('trigger-turns').value),keep_turns:Number($('keep-turns').value)});
+  if(d){await onStateLoaded(d);setMsg('折叠触发设置已保存。',false);}
+};
+$('auto-enroll-toggle').onchange=async()=>{
+  const d=await apiJson('PUT','/settings',{ui_revision:state.ui_revision,auto_enroll_enabled:$('auto-enroll-toggle').checked});
+  if(d){await onStateLoaded(d);setMsg('自动收录开关已更新。',false);}
+};
+$('clear-records').onclick=async()=>{
+  const d=await apiJson('POST','/records/clear',{ui_revision:state.ui_revision});
+  if(d){await onStateLoaded(d);setMsg('触发记录已清空。',false);}
+};
+$('btn-save-memory').onclick=async()=>{
+  const d=await apiJson('POST','/state/confirm-recover',{ui_revision:state.ui_revision,action:'save_memory'});
+  if(d){await onStateLoaded(d);setMsg('已确认保存至磁盘。',false);}
+};
+$('btn-reload-disk').onclick=async()=>{
+  const d=await apiJson('POST','/state/confirm-recover',{ui_revision:state.ui_revision,action:'reload_disk'});
+  if(d){await onStateLoaded(d);setMsg('已刷新采用磁盘最新状态。',false);}
+};
+
+(async()=>{
+  await initStorage();
+  if(storageAvailable)await loadState();
+  render();
+})();
 </script></body></html>)XCTFPANEL";
 } // namespace xctf

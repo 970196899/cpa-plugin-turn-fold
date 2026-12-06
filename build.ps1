@@ -29,6 +29,7 @@ $CoreSources = @(
     "src\config.cpp",
     "src\local_http.cpp",
     "src\provider_autodetect.cpp",
+    "src\state_store.cpp",
     "src\folder.cpp",
     "src\management.cpp",
     "src\plugin_core.cpp"
@@ -37,13 +38,13 @@ $CoreSources = @(
 $CoreList = $CoreSources -join " "
 $CommonFlags = "/nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W4 /WX /I`"$Root\src`""
 
-$DllOut = Join-Path $BuildDir "xingchi-turn-fold-v0.3.0.dll"
+$DllOut = Join-Path $BuildDir "xingchi-turn-fold-v0.4.0.dll"
 if (-not $TestOnly) {
     $AbiPath = Join-Path $Root "src\plugin_abi.cpp"
     if (-not (Test-Path $AbiPath)) {
         throw "src\plugin_abi.cpp not found"
     }
-    $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$BuildDir`" && cl $CommonFlags /LD $CoreList `"$AbiPath`" /Fo:.\ /Fe:`"$DllOut`" /link /NOLOGO winhttp.lib shell32.lib"
+    $DllCmd = "call `"$Vcvars`" >nul && cd /d `"$BuildDir`" && cl $CommonFlags /LD $CoreList `"$AbiPath`" /Fo:.\ /Fe:`"$DllOut`" /link /NOLOGO winhttp.lib shell32.lib ole32.lib"
     Write-Host "[BUILD] DLL -> $DllOut"
     cmd /c $DllCmd
     if ($LASTEXITCODE -ne 0) {
@@ -52,7 +53,7 @@ if (-not $TestOnly) {
 }
 
 $TestExe = Join-Path $BuildDir "tests.exe"
-$TestCmd = "call `"$Vcvars`" >nul && cd /d `"$BuildDir`" && cl $CommonFlags $CoreList `"$(Join-Path $Root 'tests\test_main.cpp')`" /Fo:.\ /Fe:`"$TestExe`" /link /NOLOGO winhttp.lib shell32.lib ws2_32.lib"
+$TestCmd = "call `"$Vcvars`" >nul && cd /d `"$BuildDir`" && cl $CommonFlags $CoreList `"$(Join-Path $Root 'tests\test_main.cpp')`" /Fo:.\ /Fe:`"$TestExe`" /link /NOLOGO winhttp.lib shell32.lib ws2_32.lib ole32.lib"
 Write-Host "[BUILD] Tests -> $TestExe"
 cmd /c $TestCmd
 if ($LASTEXITCODE -ne 0) {

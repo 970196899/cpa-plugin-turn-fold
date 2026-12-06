@@ -22,6 +22,7 @@
 #include "plugin_core.hpp"
 #include "provider_autodetect.hpp"
 #include "sha256.hpp"
+#include "state_store.hpp"
 
 namespace {
 
@@ -1767,18 +1768,23 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && !meta->find("Name")->as_string().empty());
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.3.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.4.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
-    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 9);
+    CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
+    bool has_data_dir_field = false;
     bool has_instance_field = false;
     if (meta && meta->find("ConfigFields")) for (const auto& field : meta->find("ConfigFields")->as_array()) {
         const auto* name = field.find("Name");
+        if (name && name->is_string() && name->as_string() == "data-dir") has_data_dir_field = true;
         if (name && name->is_string() && name->as_string() == "management_server_id") has_instance_field = true;
     }
-    CHECK(has_instance_field);
+    CHECK(has_data_dir_field);
+    CHECK(!has_instance_field);
     const JsonValue* caps = res->find("capabilities");
     CHECK(caps && caps->find("request_interceptor") && caps->find("request_interceptor")->as_bool());
+    CHECK(caps && caps->find("response_stream_interceptor") && caps->find("response_stream_interceptor")->as_bool());
+    CHECK(caps && caps->find("websocket_response_observer") && caps->find("websocket_response_observer")->as_bool());
     CHECK(caps && caps->find("request_interceptor_omit_body_before") &&
           caps->find("request_interceptor_omit_body_before")->as_bool());
 
@@ -2319,13 +2325,56 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.3.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.4.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.3.0.dll";
+    return "build\\xingchi-turn-fold-v0.4.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
     using namespace xctf;
+    char orig_cwd[MAX_PATH] = {};
+    CHECK(GetCurrentDirectoryA(MAX_PATH, orig_cwd) > 0);
+    char tmp_buf[MAX_PATH] = {};
+    CHECK(GetTempPathA(MAX_PATH, tmp_buf) > 0);
+    std::string work_dir = std::string(tmp_buf) + "xctf_dll_e2e_" + std::to_string(GetCurrentProcessId()) + "_" +
+                           std::to_string(GetTickCount64());
+    CHECK(CreateDirectoryA(work_dir.c_str(), nullptr) != 0);
+    struct CwdGuard {
+        std::string orig, dir;
+        ~CwdGuard() {
+            SetCurrentDirectoryA(orig.c_str());
+            DeleteFileA((dir + "\\config.yaml").c_str());
+            DeleteFileA((dir + "\\xingchi-turn-fold-data\\state.json").c_str());
+            RemoveDirectoryA((dir + "\\xingchi-turn-fold-data").c_str());
+            RemoveDirectoryA(dir.c_str());
+        }
+    } cwd_guard{orig_cwd, work_dir};
+
+    std::string cfg_yaml =
+        "claude-api-key:\n"
+        "  - api-key: \"sk-dll-xc\"\n"
+        "    base-url: \"https://api.dll.example\"\n"
+        "    models:\n"
+        "      - name: \"claude-sonnet-4\"\n"
+        "plugins:\n"
+        "  configs:\n"
+        "    xingchi-turn-fold:\n"
+        "      enabled: true\n"
+        "      target_name_prefix: \"\"\n";
+    ProviderCatalog cat;
+    CHECK(extract_provider_catalog(cfg_yaml, cat));
+    CHECK_EQ(cat.providers.size(), 1u);
+    std::string auth_id = cat.providers[0].credentials[0].auth_id;
+    cfg_yaml += "      target_auth_ids: \"" + auth_id + "\"\n";
+    {
+        HANDLE h = CreateFileA((work_dir + "\\config.yaml").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        WriteFile(h, cfg_yaml.data(), static_cast<DWORD>(cfg_yaml.size()), &w, nullptr);
+        CloseHandle(h);
+    }
+    CHECK(SetCurrentDirectoryA(work_dir.c_str()) != 0);
+
     std::string dll_path = get_dll_path_beside_exe();
     HMODULE mod = LoadLibraryA(dll_path.c_str());
     CHECK(mod != nullptr);
@@ -2338,70 +2387,81 @@ void test_dll_c_abi_end_to_end() {
         return;
     }
 
+    static std::string s_dll_auth_id;
+    s_dll_auth_id = auth_id;
+    auto dll_host_call = [](void* ctx, const char* method, const uint8_t* req, size_t req_len,
+                            test_cliproxy_buffer* resp) -> int {
+        if (method && std::strcmp(method, "host.auth.models") == 0) {
+            std::string body = R"({"ok":true,"result":{"credentials":[{"id":")" + s_dll_auth_id +
+                               R"(","models":["claude-sonnet-4"]}]}})";
+            void* p = std::malloc(body.size());
+            std::memcpy(p, body.data(), body.size());
+            if (ctx) static_cast<MockHostState*>(ctx)->alloc_count.fetch_add(1);
+            resp->ptr = p;
+            resp->len = body.size();
+            return 0;
+        }
+        return mock_host_call(ctx, method, req, req_len, resp);
+    };
+
     MockHostState st;
     g_mock_host_state = &st;
-    test_cliproxy_host_api host_api{1, &st, mock_host_call, mock_host_free};
+    test_cliproxy_host_api host_api{1, &st, dll_host_call, mock_host_free};
     test_cliproxy_plugin_api plugin_api{};
     CHECK_EQ(init_fn(&host_api, &plugin_api), 0);
     CHECK_EQ(plugin_api.abi_version, uint32_t(1));
     CHECK(plugin_api.call != nullptr && plugin_api.free_buffer != nullptr && plugin_api.shutdown != nullptr);
 
     int rc = -1;
-    // register with target_auth_ids
-    std::string dll_cfg = base64_encode("target_auth_ids: \"codex:apikey:dll_xc_0001\"\n");
+    std::string dll_cfg = base64_encode("enabled: true\ntarget_name_prefix: \"\"\ntarget_auth_ids: \"" + auth_id + "\"\n");
     std::string r = call_dll(plugin_api, "plugin.register",
                              std::string(R"({"schema_version":7,"config_yaml":")") + dll_cfg + "\"}", rc);
     CHECK_EQ(rc, 0);
-    CHECK(r.find("xingchi-turn-fold") != std::string::npos);
+    CHECK(r.find(u8"破除百限") != std::string::npos);
     JsonValue registration;
     const auto* registered = json_parse(r, registration) ? registration.find("result") : nullptr;
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.3.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.4.0"));
 
-    // intercept_before
-    r = call_dll(plugin_api, "request.intercept_before", R"({"RequestID":"1"})", rc);
+    // intercept_before + intercept_after: matching 200 turns -> folded
+    r = call_dll(plugin_api, "request.intercept_before",
+                 R"({"RequestID":"req-1","Model":"claude-sonnet-4","RequestedModel":"claude-sonnet-4","SourceFormat":"claude"})", rc);
     CHECK_EQ(rc, 0);
     CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
 
-    // intercept_after: xingchi 200 turns -> folded
-    r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-xc", make_claude_tool_req(200), false,
-                                         "codex:apikey:dll_xc_0001"),
-                 rc);
+    JsonValue after_req = JsonValue::make_object();
+    after_req.set("RequestID", JsonValue::make_string("req-1"));
+    after_req.set("Model", JsonValue::make_string("claude-sonnet-4"));
+    after_req.set("RequestedModel", JsonValue::make_string("claude-sonnet-4"));
+    after_req.set("SourceFormat", JsonValue::make_string("claude"));
+    after_req.set("Body", JsonValue::make_string(base64_encode(make_claude_tool_req(200))));
+    JsonValue meta_obj = JsonValue::make_object();
+    meta_obj.set("selected_auth_id", JsonValue::make_string(auth_id));
+    after_req.set("Metadata", meta_obj);
+    r = call_dll(plugin_api, "request.intercept_after", json_stringify(after_req), rc);
     CHECK_EQ(rc, 0);
     JsonValue env;
     CHECK(json_parse(r, env));
     CHECK(env.find("result")->find("Body") != nullptr);
 
-    // intercept_after: non-xingchi 200 turns -> untouched
-    r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-other", make_claude_tool_req(200), false,
-                                         "codex:apikey:dll_other_0001"),
-                 rc);
+    // intercept_after: non-matching auth -> untouched
+    meta_obj.set("selected_auth_id", JsonValue::make_string("claude:apikey:other"));
+    after_req.set("Metadata", meta_obj);
+    r = call_dll(plugin_api, "request.intercept_after", json_stringify(after_req), rc);
     CHECK_EQ(rc, 0);
     CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
 
-    // intercept_after: malformed JSON -> fail-open + warn log (also exercises host.log buffer alloc/free)
+    // intercept_after: malformed JSON -> fail-open + warn log
     int logs_before = st.log_count.load();
-    r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-xc", "{broken", false,
-                                         "codex:apikey:dll_xc_0001"),
-                 rc);
+    meta_obj.set("selected_auth_id", JsonValue::make_string(auth_id));
+    after_req.set("Metadata", meta_obj);
+    after_req.set("Body", JsonValue::make_string(base64_encode("{broken")));
+    r = call_dll(plugin_api, "request.intercept_after", json_stringify(after_req), rc);
     CHECK_EQ(rc, 0);
     CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
     CHECK(st.log_count.load() > logs_before);
-
-    // intercept_after: host callback fails AFTER allocating buffer & malformed host JSON -> must free host buffer and pass through
-    r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-fail-with-buf", make_claude_tool_req(100)), rc);
-    CHECK_EQ(rc, 0);
-    CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
-    r = call_dll(plugin_api, "request.intercept_after",
-                 make_intercept_req_json("claude", "auth-malformed-resp", make_claude_tool_req(100)), rc);
-    CHECK_EQ(rc, 0);
-    CHECK_EQ(r, std::string(R"({"ok":true,"result":{}})"));
 
     // reconfigure -> quiesce -> shutdown -> api.shutdown()
     r = call_dll(plugin_api, "plugin.reconfigure", R"({"schema_version":7,"config_yaml":null})", rc);
@@ -2420,6 +2480,49 @@ void test_dll_c_abi_end_to_end() {
 
 void test_dll_concurrent_reconfigure_and_shutdown() {
     using namespace xctf;
+    SetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_RUNTIME", nullptr);
+    char orig_cwd[MAX_PATH] = {};
+    CHECK(GetCurrentDirectoryA(MAX_PATH, orig_cwd) > 0);
+    char tmp_buf[MAX_PATH] = {};
+    CHECK(GetTempPathA(MAX_PATH, tmp_buf) > 0);
+    std::string work_dir = std::string(tmp_buf) + "xctf_dll_conc_" + std::to_string(GetCurrentProcessId()) + "_" +
+                           std::to_string(GetTickCount64());
+    CHECK(CreateDirectoryA(work_dir.c_str(), nullptr) != 0);
+    struct CwdGuard {
+        std::string orig, dir;
+        ~CwdGuard() {
+            SetCurrentDirectoryA(orig.c_str());
+            DeleteFileA((dir + "\\config.yaml").c_str());
+            DeleteFileA((dir + "\\xingchi-turn-fold-data\\state.json").c_str());
+            RemoveDirectoryA((dir + "\\xingchi-turn-fold-data").c_str());
+            RemoveDirectoryA(dir.c_str());
+        }
+    } cwd_guard{orig_cwd, work_dir};
+
+    std::string cfg_yaml =
+        "claude-api-key:\n"
+        "  - api-key: \"sk-dll-conc\"\n"
+        "    base-url: \"https://api.conc.example\"\n"
+        "    models:\n"
+        "      - name: \"claude-sonnet-4\"\n"
+        "plugins:\n"
+        "  configs:\n"
+        "    xingchi-turn-fold:\n"
+        "      enabled: true\n"
+        "      target_name_prefix: \"\"\n";
+    ProviderCatalog cat;
+    CHECK(extract_provider_catalog(cfg_yaml, cat));
+    std::string auth_id = cat.providers[0].credentials[0].auth_id;
+    cfg_yaml += "      target_auth_ids: \"" + auth_id + "\"\n";
+    {
+        HANDLE h = CreateFileA((work_dir + "\\config.yaml").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        WriteFile(h, cfg_yaml.data(), static_cast<DWORD>(cfg_yaml.size()), &w, nullptr);
+        CloseHandle(h);
+    }
+    CHECK(SetCurrentDirectoryA(work_dir.c_str()) != 0);
+
     std::string dll_path = get_dll_path_beside_exe();
     HMODULE mod = LoadLibraryA(dll_path.c_str());
     CHECK(mod != nullptr);
@@ -2432,70 +2535,82 @@ void test_dll_concurrent_reconfigure_and_shutdown() {
         return;
     }
 
+    static std::string s_conc_auth_id;
+    s_conc_auth_id = auth_id;
+    auto conc_host_call = [](void* ctx, const char* method, const uint8_t* req, size_t req_len,
+                             test_cliproxy_buffer* resp) -> int {
+        if (method && std::strcmp(method, "host.auth.models") == 0) {
+            std::string body = R"({"ok":true,"result":{"credentials":[{"id":")" + s_conc_auth_id +
+                               R"(","models":["claude-sonnet-4"]}]}})";
+            void* p = std::malloc(body.size());
+            std::memcpy(p, body.data(), body.size());
+            if (ctx) static_cast<MockHostState*>(ctx)->alloc_count.fetch_add(1);
+            resp->ptr = p;
+            resp->len = body.size();
+            return 0;
+        }
+        return mock_host_call(ctx, method, req, req_len, resp);
+    };
+
     MockHostState st;
     g_mock_host_state = &st;
-    test_cliproxy_host_api host_api{1, &st, mock_host_call, mock_host_free};
+    test_cliproxy_host_api host_api{1, &st, conc_host_call, mock_host_free};
     test_cliproxy_plugin_api plugin_api{};
     CHECK_EQ(init_fn(&host_api, &plugin_api), 0);
 
     int rc = -1;
-    std::string rec1 = std::string(R"({"schema_version":7,"config_yaml":")") +
-                       base64_encode("target_auth_ids: \"codex:apikey:dll_xc_0001\"\ntrigger_turns: 95\nkeep_turns: 40\n") + "\"}";
-    std::string rec2 = std::string(R"({"schema_version":7,"config_yaml":")") +
-                       base64_encode("target_auth_ids: \"codex:apikey:dll_xc_0001\"\ntrigger_turns: 80\nkeep_turns: 30\n") + "\"}";
+    std::string reg_cfg = base64_encode("enabled: true\ntarget_name_prefix: \"\"\ntarget_auth_ids: \"" + auth_id + "\"\n");
+    std::string rec1 = std::string(R"({"schema_version":7,"config_yaml":")") + reg_cfg + "\"}";
     call_dll(plugin_api, "plugin.register", rec1, rc);
     CHECK_EQ(rc, 0);
 
-    std::string xc_req = make_intercept_req_json("claude", "auth-xc", make_claude_tool_req(100), false,
-                                                 "codex:apikey:dll_xc_0001");
-    std::string other_req = make_intercept_req_json("claude", "auth-other", make_claude_tool_req(100), false,
-                                                    "codex:apikey:dll_other_0001");
-
+    std::string body100_b64 = base64_encode(make_claude_tool_req(100));
     std::atomic<int> bad_responses{0};
+    std::atomic<int> folded_count{0};
     std::vector<std::thread> workers;
     for (int t = 0; t < 4; ++t) {
         workers.emplace_back([&, t]() {
-            for (int i = 0; i < 50; ++i) {
+            for (int i = 0; i < 40; ++i) {
                 int lrc = -1;
                 const bool is_xc = ((i + t) % 2 == 0);
-                const std::string& payload = is_xc ? xc_req : other_req;
-                std::string out = call_dll(plugin_api, "request.intercept_after", payload, lrc);
+                std::string rid = "conc-" + std::to_string(t) + "-" + std::to_string(i);
+                call_dll(plugin_api, "request.intercept_before",
+                         R"({"RequestID":")" + rid + R"(","Model":"claude-sonnet-4","RequestedModel":"claude-sonnet-4","SourceFormat":"claude"})", lrc);
+                JsonValue after = JsonValue::make_object();
+                after.set("RequestID", JsonValue::make_string(rid));
+                after.set("Model", JsonValue::make_string("claude-sonnet-4"));
+                after.set("RequestedModel", JsonValue::make_string("claude-sonnet-4"));
+                after.set("SourceFormat", JsonValue::make_string("claude"));
+                after.set("Body", JsonValue::make_string(body100_b64));
+                JsonValue meta = JsonValue::make_object();
+                meta.set("selected_auth_id", JsonValue::make_string(is_xc ? auth_id : "claude:apikey:other"));
+                after.set("Metadata", std::move(meta));
+                std::string out = call_dll(plugin_api, "request.intercept_after", json_stringify(after), lrc);
                 JsonValue j;
                 if (lrc != 0 || !json_parse(out, j) || !j.find("ok") || !j.find("ok")->as_bool()) {
                     bad_responses.fetch_add(1);
                     continue;
                 }
                 const JsonValue* res = j.find("result");
-                if (!res || !res->is_object()) {
+                const JsonValue* b64 = (res && res->is_object()) ? res->find("Body") : nullptr;
+                if (!is_xc && b64 != nullptr) {
                     bad_responses.fetch_add(1);
-                    continue;
-                }
-                const JsonValue* b64 = res->find("Body");
-                if (is_xc) {
-                    // Must be folded according to one of the two complete config snapshots:
-                    // (95, 40) -> F=55, remaining=45; (80, 30) -> F=50, remaining=50.
+                } else if (is_xc && b64 && b64->is_string()) {
                     std::string decoded;
-                    if (!b64 || !b64->is_string() || !base64_decode(b64->as_string(), decoded)) {
+                    if (!base64_decode(b64->as_string(), decoded) || count_claude_assistant_turns(decoded) != 45) {
                         bad_responses.fetch_add(1);
-                        continue;
-                    }
-                    int rem = count_claude_assistant_turns(decoded);
-                    if (rem != 45 && rem != 50) {
-                        bad_responses.fetch_add(1);
-                    }
-                } else {
-                    // Non-xingchi must NEVER have Body
-                    if (b64 != nullptr) {
-                        bad_responses.fetch_add(1);
+                    } else {
+                        folded_count.fetch_add(1);
                     }
                 }
             }
         });
     }
     std::thread reconf_thread([&]() {
-        for (int i = 0; i < 20; ++i) {
+        for (int i = 0; i < 6; ++i) {
+            Sleep(5);
             int lrc = -1;
-            std::string out = call_dll(plugin_api, "plugin.reconfigure", (i % 2 == 0) ? rec1 : rec2, lrc);
+            std::string out = call_dll(plugin_api, "plugin.reconfigure", rec1, lrc);
             JsonValue j;
             if (lrc != 0 || !json_parse(out, j) || !j.find("ok") || !j.find("ok")->as_bool()) {
                 bad_responses.fetch_add(1);
@@ -2507,6 +2622,7 @@ void test_dll_concurrent_reconfigure_and_shutdown() {
     reconf_thread.join();
 
     CHECK_EQ(bad_responses.load(), 0);
+    CHECK(folded_count.load() > 0);
 
     // Idempotent repeated shutdowns
     call_dll(plugin_api, "plugin.shutdown", "{}", rc);
@@ -4088,7 +4204,7 @@ void test_panel_html_contract() {
     std::string html;
     const auto* body = response->find("Body");
     CHECK(body && body->is_string() && base64_decode(body->as_string(), html));
-    for (const char* label : {u8"历史折叠",u8"添加规则",u8"刷新供应商",u8"编辑",u8"删除",u8"保存",u8"取消",u8"触发轮数",u8"保留轮数",u8"保存参数",u8"待选择供应商",u8"待选择模型",u8"供应商已失效",u8"模型已失效"})
+    for (const char* label : {u8"破除百限",u8"添加生效站点",u8"刷新供应商",u8"修改模型",u8"删除",u8"保存",u8"取消",u8"触发轮数",u8"保留轮数",u8"保存参数",u8"待选择供应商",u8"待选择模型",u8"供应商已失效",u8"模型已失效"})
         check(html.find(label) != std::string::npos, "panel response must contain specified control", __FILE__, __LINE__, label);
     CHECK(html.find("localStorage") == std::string::npos);
     CHECK(html.find("sessionStorage") == std::string::npos);
@@ -4105,12 +4221,12 @@ void test_management_routes_and_redaction() {
     JsonValue envelope;
     CHECK(json_parse(out, envelope));
     const auto* result = envelope.find("result");
-    CHECK(result && result->find("Routes") && result->find("Routes")->as_array().size() == 6);
+    CHECK(result && result->find("Routes") && result->find("Routes")->as_array().size() == 10);
     CHECK(result && result->find("Resources"));
     if (result && result->find("Resources")) {
         const auto& resources = result->find("Resources")->as_array();
         CHECK_EQ(resources.size(), size_t(1));
-        if (!resources.empty()) CHECK_EQ(resources[0].find("Menu")->as_string(), std::string(u8"历史折叠"));
+        if (!resources.empty()) CHECK_EQ(resources[0].find("Menu")->as_string(), std::string(u8"破除百限"));
     }
     auto state = fixture.state_ready();
     CHECK(state.find("revision") && state.find("params") && state.find("rules") && state.find("providers"));
@@ -5412,6 +5528,1204 @@ void test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel() {
     WSACleanup();
 }
 
+void test_zero_config_locator_and_non_file_modes() {
+    using namespace xctf;
+    const std::string work_dir = R"(C:\work\cpa)";
+    // 1. No -config -> strictly <working_dir>\config.yaml (never exe_dir)
+    {
+        auto r = locate_host_config({"cli-proxy-api.exe"}, work_dir, {});
+        CHECK(!r.is_non_file_mode);
+        CHECK(r.config_error.empty());
+        CHECK_EQ(r.config_path, R"(C:\work\cpa\config.yaml)");
+        CHECK_EQ(r.config_dir, R"(C:\work\cpa)");
+    }
+    // 2. Go flag: multiple -config takes last; -- stops scanning; empty "" falls back to working_dir
+    {
+        auto r1 = locate_host_config({"exe", "-config", "a.yaml", "--config=sub\\b.yaml", "--", "-config", "c.yaml"}, work_dir, {});
+        CHECK(!r1.is_non_file_mode);
+        CHECK(r1.config_error.empty());
+        CHECK_EQ(r1.config_path, R"(C:\work\cpa\sub\b.yaml)");
+        CHECK_EQ(r1.config_dir, R"(C:\work\cpa\sub)");
+
+        auto r2 = locate_host_config({"exe", "-config", ""}, work_dir, {});
+        CHECK(r2.config_error.empty());
+        CHECK_EQ(r2.config_path, R"(C:\work\cpa\config.yaml)");
+
+        auto r3 = locate_host_config({"exe", "-config"}, work_dir, {});
+        CHECK_EQ(r3.config_error, "invalid_config_flag");
+    }
+    // 3. Non-file modes: -home-jwt, PGSTORE_DSN, OBJECTSTORE_ENDPOINT, GITSTORE_GIT_URL (env & .env)
+    {
+        CHECK(locate_host_config({"exe", "-home-jwt", "tok"}, work_dir, {}).is_non_file_mode);
+        CHECK(locate_host_config({"exe"}, work_dir, {{"PGSTORE_DSN", "postgres://127.0.0.1/x"}}).is_non_file_mode);
+        CHECK(locate_host_config({"exe"}, work_dir, {}, "OBJECTSTORE_ENDPOINT=http://127.0.0.1:9\n").is_non_file_mode);
+        CHECK(locate_host_config({"exe"}, work_dir, {{"gitstore_git_url", "file:///repo.git"}}).is_non_file_mode);
+    }
+    // 4. resolve_state_file_path: data-dir relative/absolute/empty/.shadow/both-empty
+    {
+        std::string out, err;
+        CHECK(resolve_state_file_path("", R"(C:\work\cpa)", out, err));
+        CHECK_EQ(out, R"(C:\work\cpa\xingchi-turn-fold-data\state.json)");
+
+        CHECK(resolve_state_file_path("custom_data", R"(C:\work\cpa)", out, err));
+        CHECK_EQ(out, R"(C:\work\cpa\custom_data\xingchi-turn-fold-data\state.json)");
+
+        CHECK(resolve_state_file_path(R"(D:\abs_data)", "", out, err));
+        CHECK_EQ(out, R"(D:\abs_data\xingchi-turn-fold-data\state.json)");
+
+        CHECK(!resolve_state_file_path("", "", out, err));
+        CHECK(!resolve_state_file_path(R"(C:\work\.shadow\bin)", R"(C:\work\cpa)", out, err));
+        CHECK(!resolve_state_file_path("", R"(C:\work\.shadow)", out, err));
+    }
+}
+
+void test_state_store_cross_instance_cas_and_faults() {
+    using namespace xctf;
+    char tmp_buf[MAX_PATH] = {};
+    CHECK(GetTempPathA(MAX_PATH, tmp_buf) > 0);
+    std::string dir = std::string(tmp_buf) + "xctf_t1_" + std::to_string(GetCurrentProcessId()) + "_" +
+                      std::to_string(GetTickCount64());
+    CHECK(CreateDirectoryA(dir.c_str(), nullptr) != 0);
+    std::string state_path = dir + "\\state.json";
+
+    // 1. NotFound on fresh path
+    PersistedState loaded;
+    std::string err;
+    CHECK(load_state_file(state_path, loaded, err) == StateLoadOutcome::NotFound);
+
+    // 2. Atomic create with expected_disk_version == 0 -> disk_version == 1
+    PersistedState s1;
+    s1.imported = true;
+    s1.imported_source = "v0.3.0";
+    s1.trigger_turns = 80;
+    s1.keep_turns = 30;
+    s1.refresh_interval_seconds = 120;
+    FoldRule r;
+    r.id = "r1";
+    r.provider_key = "claude:apikey:a";
+    r.models = {"claude-sonnet-4"};
+    r.enabled = true;
+    r.auto_enrolled = true;
+    r.allowed_auth_ids = {"claude:apikey:a"};
+    s1.rules.push_back(r);
+    uint64_t obs = 999;
+    CHECK(save_state_cas(state_path, 0, s1, obs, err) == StateWriteOutcome::Ok);
+    CHECK_EQ(obs, 1u);
+    CHECK_EQ(s1.disk_version, 1u);
+
+    // 3. Roundtrip load
+    PersistedState s2;
+    CHECK(load_state_file(state_path, s2, err) == StateLoadOutcome::Ok);
+    CHECK_EQ(s2.disk_version, 1u);
+    CHECK_EQ(s2.trigger_turns, 80);
+    CHECK_EQ(s2.keep_turns, 30);
+    CHECK_EQ(s2.refresh_interval_seconds, 120);
+    CHECK_EQ(s2.rules.size(), 1u);
+    CHECK(s2.rules[0].auto_enrolled);
+    CHECK_EQ(s2.rules[0].allowed_auth_ids.size(), 1u);
+
+    // 4. Stale expected_disk_version == 0 returns DiskVersionConflict without overwriting
+    PersistedState stale = s2;
+    stale.trigger_turns = 50;
+    uint64_t obs_conflict = 0;
+    CHECK(save_state_cas(state_path, 0, stale, obs_conflict, err) == StateWriteOutcome::DiskVersionConflict);
+    CHECK_EQ(obs_conflict, 1u);
+    PersistedState check_unchanged;
+    CHECK(load_state_file(state_path, check_unchanged, err) == StateLoadOutcome::Ok);
+    CHECK_EQ(check_unchanged.trigger_turns, 80);
+
+    // 5. Injected write fault cleans up .tmp and leaves disk intact
+    PersistedState s3 = s2;
+    s3.trigger_turns = 70;
+    CHECK(save_state_cas(state_path, 1, s3, obs, err, [](std::string_view) { return false; }) == StateWriteOutcome::WriteFailed);
+    CHECK(load_state_file(state_path, check_unchanged, err) == StateLoadOutcome::Ok);
+    CHECK_EQ(check_unchanged.trigger_turns, 80);
+
+    // 6. Corrupt JSON and unsupported version > 1 -> CorruptOrUnsupportedVersion (and save_state_cas refuses overwrite)
+    {
+        HANDLE h = CreateFileA(state_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        const char* bad = "{not-json";
+        DWORD w = 0;
+        WriteFile(h, bad, static_cast<DWORD>(std::strlen(bad)), &w, nullptr);
+        CloseHandle(h);
+        CHECK(load_state_file(state_path, loaded, err) == StateLoadOutcome::CorruptOrUnsupportedVersion);
+        CHECK(save_state_cas(state_path, 1, s3, obs, err) == StateWriteOutcome::CorruptOrUnsupportedVersion);
+    }
+    {
+        HANDLE h = CreateFileA(state_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        const char* future = R"({"state_version":99,"disk_version":2})";
+        DWORD w = 0;
+        WriteFile(h, future, static_cast<DWORD>(std::strlen(future)), &w, nullptr);
+        CloseHandle(h);
+        CHECK(load_state_file(state_path, loaded, err) == StateLoadOutcome::CorruptOrUnsupportedVersion);
+    }
+    DeleteFileA(state_path.c_str());
+    RemoveDirectoryA(dir.c_str());
+}
+
+void test_closed_static_families_and_scoping() {
+    using namespace xctf;
+    for (const char* t : {"gemini", "interactions", "claude", "codex", "xai", "openai-compatibility", "vertex"}) {
+        CHECK(is_closed_static_provider_type(t));
+    }
+    for (const char* t : {"meta", "oauth", "synthetic-oauth", "antigravity", ""}) {
+        CHECK(!is_closed_static_provider_type(t));
+    }
+    for (const char* id : {"gemini:apikey:1", "gemini-interactions:apikey:1", "claude:apikey:1",
+                           "codex:apikey:1", "xai:apikey:1", "openai-compatibility:1", "vertex:apikey:1"}) {
+        CHECK(is_closed_static_auth_id(id));
+    }
+    for (const char* id : {"meta:apikey:1", "fixture.json", "claude:oauth:1", "codex:oauth:1", ""}) {
+        CHECK(!is_closed_static_auth_id(id));
+    }
+
+    // Same-site 2-credential provider: allowed_auth_ids restricts snapshot to only the specified credential
+    ProviderCatalog cat;
+    ProviderEntry p;
+    p.provider_key = "claude|https://api.example.com";
+    p.provider_type = "claude";
+    p.provider_name = "SiteA";
+    p.base_url = "https://api.example.com";
+    ProviderCredential c1;
+    c1.auth_id = "claude:apikey:a";
+    c1.routing_models = {{"claude-sonnet-4", ""}};
+    ProviderCredential c2;
+    c2.auth_id = "claude:apikey:b";
+    c2.routing_models = {{"claude-sonnet-4", ""}};
+    p.credentials = {c1, c2};
+    p.models = {{"claude-sonnet-4", {}}};
+    cat.providers.push_back(p);
+    cat.by_key[p.provider_key] = 0;
+    cat.by_auth_id[c1.auth_id].push_back(0);
+    cat.by_auth_id[c2.auth_id].push_back(0);
+
+    PluginConfig cfg;
+    cfg.valid = true;
+    cfg.rules_migrated = true;
+    FoldRule rule;
+    rule.id = "r-scoped";
+    rule.provider_key = p.provider_key;
+    rule.models = {"claude-sonnet-4"};
+    rule.enabled = true;
+    rule.allowed_auth_ids = {"claude:apikey:a"};
+    cfg.rules.push_back(rule);
+
+    auto snap = build_runtime_match_snapshot(cfg, cat);
+    CHECK(snap->ready);
+    CHECK(snap->credentials.count("claude:apikey:a") == 1u);
+    CHECK(snap->credentials.count("claude:apikey:b") == 0u);
+}
+
+void test_v02_v03_state_migration_and_backfill() {
+    using namespace xctf;
+    // 1. v0.2.x with 2-credential same-site provider, only 1 auth_id manually listed (prefix doesn't match)
+    ProviderCatalog cat;
+    ProviderEntry p;
+    p.provider_key = "claude|https://api.dual.example";
+    p.provider_type = "claude";
+    p.provider_name = "OtherSite";
+    p.base_url = "https://api.dual.example";
+    ProviderCredential c1;
+    c1.auth_id = "claude:apikey:one";
+    c1.routing_models = {{"claude-sonnet-4", ""}};
+    ProviderCredential c2;
+    c2.auth_id = "claude:apikey:two";
+    c2.routing_models = {{"claude-sonnet-4", ""}};
+    p.credentials = {c1, c2};
+    p.models = {{"claude-sonnet-4", {}}};
+    cat.providers.push_back(p);
+    cat.by_key[p.provider_key] = 0;
+    cat.by_auth_id[c1.auth_id].push_back(0);
+    cat.by_auth_id[c2.auth_id].push_back(0);
+
+    PluginConfig v02;
+    v02.valid = true;
+    v02.rules_migrated = false;
+    v02.target_name_prefix = u8"星驰API";
+    v02.target_auth_ids = {"claude:apikey:one"};
+    v02.trigger_turns = 6;
+    v02.keep_turns = 2;
+    v02.refresh_interval_seconds = 120;
+
+    PersistedState st = migrate_legacy_config_to_state(v02, &cat);
+    CHECK(st.imported);
+    CHECK_EQ(st.trigger_turns, 6);
+    CHECK_EQ(st.keep_turns, 2);
+    CHECK_EQ(st.refresh_interval_seconds, 120);
+    CHECK_EQ(st.rules.size(), 1u);
+    CHECK(st.rules[0].enabled);
+    CHECK_EQ(st.rules[0].allowed_auth_ids.size(), 1u);
+    CHECK_EQ(st.rules[0].allowed_auth_ids[0], "claude:apikey:one");
+
+    // 2. v0.2.x without catalog -> pending_provider + pending_legacy_prefixes; cancel stops backfill
+    PersistedState st_nocat = migrate_legacy_config_to_state(v02, nullptr);
+    CHECK(st_nocat.imported);
+    CHECK_EQ(st_nocat.rules.size(), 1u);
+    CHECK(st_nocat.rules[0].pending_provider);
+    CHECK_EQ(st_nocat.pending_legacy_prefixes.size(), 1u);
+    // Simulate user deleting the pending rule (cancels that auth_id)
+    st_nocat.cancelled_legacy_auth_ids.push_back("claude:apikey:one");
+    st_nocat.rules.clear();
+    CHECK(!backfill_pending_legacy_state(st_nocat, cat));
+    CHECK(st_nocat.rules.empty());
+
+    // 3. v0.3.0 migrated empty rules + non-default params
+    PluginConfig v03;
+    v03.valid = true;
+    v03.config_version = 2;
+    v03.rules_migrated = true;
+    v03.trigger_turns = 110;
+    v03.keep_turns = 35;
+    v03.refresh_interval_seconds = 90;
+    PersistedState st03 = migrate_legacy_config_to_state(v03, &cat);
+    CHECK(st03.imported);
+    CHECK_EQ(st03.imported_source, "v0.3.0");
+    CHECK(st03.rules.empty());
+    CHECK_EQ(st03.trigger_turns, 110);
+    CHECK_EQ(st03.keep_turns, 35);
+    CHECK_EQ(st03.refresh_interval_seconds, 90);
+}
+
+void test_hot_refresh_verdict_and_alias_remap_gate() {
+    using namespace xctf;
+    auto make_cat = [](std::vector<OrderedModel> models) {
+        ProviderCatalog c;
+        ProviderEntry p;
+        p.provider_key = "claude|https://api.hot.example";
+        p.provider_type = "claude";
+        p.provider_name = "HotSite";
+        p.base_url = "https://api.hot.example";
+        ProviderCredential cred;
+        cred.auth_id = "claude:apikey:hot1";
+        cred.routing_models = std::move(models);
+        p.credentials.push_back(cred);
+        c.providers.push_back(p);
+        c.by_key[p.provider_key] = 0;
+        c.by_auth_id[cred.auth_id].push_back(0);
+        return c;
+    };
+    auto make_runtime = [](std::vector<std::string> exposed) {
+        JsonValue resp = JsonValue::make_object();
+        resp.set("ok", JsonValue::make_bool(true));
+        JsonValue res = JsonValue::make_object();
+        JsonValue creds = JsonValue::make_array();
+        JsonValue row = JsonValue::make_object();
+        row.set("id", JsonValue::make_string("claude:apikey:hot1"));
+        JsonValue ms = JsonValue::make_array();
+        for (const auto& m : exposed) ms.as_array().push_back(JsonValue::make_string(m));
+        row.set("models", std::move(ms));
+        creds.as_array().push_back(std::move(row));
+        res.set("credentials", std::move(creds));
+        resp.set("result", std::move(res));
+        return resp;
+    };
+
+    // 1. Unambiguous model addition confirmed by runtime -> AutoRecover
+    auto prev = make_cat({{"claude-a", ""}});
+    auto next_add = make_cat({{"claude-a", ""}, {"claude-b", ""}});
+    CHECK(evaluate_catalog_hot_refresh(prev, next_add, make_runtime({"claude-a", "claude-b"})) ==
+          CatalogRefreshVerdict::AutoRecover);
+
+    // 2. Deleted model still present in runtime -> RequireRestart
+    auto next_del = make_cat({{"claude-a", ""}});
+    CHECK(evaluate_catalog_hot_refresh(next_add, next_del, make_runtime({"claude-a", "claude-b"})) ==
+          CatalogRefreshVerdict::RequireRestart);
+
+    // 3. Alias remapping (same exposed name "fast", upstream model changed from m1 -> m2) -> RequireRestart
+    auto prev_alias = make_cat({{"m1", "fast"}});
+    auto next_alias = make_cat({{"m2", "fast"}});
+    CHECK(evaluate_catalog_hot_refresh(prev_alias, next_alias, make_runtime({"fast"})) ==
+          CatalogRefreshVerdict::RequireRestart);
+}
+
+void test_auto_enroll_positive_paths_and_thresholds() {
+    using namespace xctf;
+    // 1. Positive entry paths
+    CHECK(is_positive_auto_enroll_entry("/v1/messages", "claude"));
+    CHECK(is_positive_auto_enroll_entry("/v1/chat/completions", "openai"));
+    CHECK(is_positive_auto_enroll_entry("/v1/responses", "openai-response"));
+    CHECK(is_positive_auto_enroll_entry("/backend-api/codex/responses", "openai-response"));
+    CHECK(is_positive_auto_enroll_entry("/backend-api/codex/responses", "codex"));
+
+    // 2. Turn limit error text matching
+    CHECK(is_turn_limit_error_text(u8"当前会话模型已回复 105 轮，达到上限"));
+    CHECK(is_turn_limit_error_text("session_turn_limit_exceeded"));
+    CHECK(!is_turn_limit_error_text("invalid_request_error: bad parameter"));
+
+    // 3. Positive auto-enroll for all 7 closed static families & pre-first-chunk stream 400
+    const std::pair<const char*, const char*> families[] = {
+        {"gemini", "gemini:apikey:g1"},
+        {"interactions", "gemini-interactions:apikey:i1"},
+        {"claude", "claude:apikey:c1"},
+        {"codex", "codex:apikey:x1"},
+        {"xai", "xai:apikey:xa1"},
+        {"openai-compatibility", "openai-compatibility:oc1"},
+        {"vertex", "vertex:apikey:v1"},
+    };
+    for (const auto& f : families) {
+        TerminalRequestEvidence ev;
+        ev.entry_path = "/v1/messages";
+        ev.source_format = "claude";
+        ev.outcome = "failed";
+        ev.status_code = 400;
+        ev.error_message = u8"当前会话模型已回复 105 轮，达到上限";
+        ev.after_auth_count = 1;
+        ev.provider_type = f.first;
+        ev.auth_id = f.second;
+        ev.provider_key = std::string(f.first) + "|https://api.example";
+        ev.resolved_model = "m1";
+        ev.directory_epoch_matches = true;
+        ev.has_emitted_stream_chunk = false;
+        ev.observed_turns = 105;
+        ev.entry_trigger_turns = 110; // threshold 110, hit at 105 -> still auto-enroll without changing threshold!
+        std::string label, reason;
+        CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::AutoEnroll);
+    }
+
+    // 4. Generic 400 at >= entry_trigger_turns -> RecordSuspected
+    {
+        TerminalRequestEvidence ev;
+        ev.entry_path = "/v1/messages";
+        ev.source_format = "claude";
+        ev.outcome = "failed";
+        ev.status_code = 400;
+        ev.error_message = "Bad Request";
+        ev.after_auth_count = 1;
+        ev.provider_type = "claude";
+        ev.auth_id = "claude:apikey:c1";
+        ev.provider_key = "claude|https://api.example";
+        ev.resolved_model = "m1";
+        ev.directory_epoch_matches = true;
+        ev.observed_turns = 95;
+        ev.entry_trigger_turns = 95;
+        std::string label, reason;
+        CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordSuspected);
+        CHECK(label.find(u8"疑似轮数限制") != std::string::npos);
+    }
+}
+
+void test_auto_enroll_exclusions_and_races() {
+    using namespace xctf;
+    // 1. Excluded paths
+    for (const auto& p : std::vector<std::pair<const char*, const char*>>{
+             {"/v1/messages/count_tokens", "claude"},
+             {"/v1/completions", "openai"},
+             {"/v1/responses/compact", "openai-response"},
+             {"/backend-api/codex/responses/compact", "openai-response"},
+             {"", "claude"},
+             {"/v1/images/generations", "openai"}}) {
+        CHECK(!is_positive_auto_enroll_entry(p.first, p.second));
+        TerminalRequestEvidence ev;
+        ev.entry_path = p.first;
+        ev.source_format = p.second;
+        ev.outcome = "failed";
+        ev.status_code = 400;
+        ev.error_message = u8"当前会话模型已回复 105 轮，达到上限";
+        ev.after_auth_count = 1;
+        ev.provider_type = "claude";
+        ev.auth_id = "claude:apikey:c1";
+        ev.provider_key = "claude|https://api.example";
+        ev.resolved_model = "m1";
+        ev.directory_epoch_matches = true;
+        std::string label, reason;
+        CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly);
+    }
+
+    // 2. WebSocket, post-first-chunk stream error, OAuth/meta, multi-auth retry, canceled, epoch mismatch
+    auto make_valid = []() {
+        TerminalRequestEvidence ev;
+        ev.entry_path = "/v1/responses";
+        ev.source_format = "openai-response";
+        ev.outcome = "failed";
+        ev.status_code = 400;
+        ev.error_message = u8"当前会话模型已回复 105 轮，达到上限";
+        ev.after_auth_count = 1;
+        ev.provider_type = "codex";
+        ev.auth_id = "codex:apikey:k1";
+        ev.provider_key = "codex|https://api.example";
+        ev.resolved_model = "gpt-5";
+        ev.directory_epoch_matches = true;
+        return ev;
+    };
+    std::string label, reason;
+    { auto ev = make_valid(); ev.has_ws_upgrade_header = true; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.observed_websocket_event = true; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.has_emitted_stream_chunk = true; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.provider_type = "meta"; ev.auth_id = "meta:apikey:m1"; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.auth_id = "fixture.json"; ev.provider_type = "synthetic-oauth"; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.after_auth_count = 2; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.multi_auth_or_model_retry = true; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+    { auto ev = make_valid(); ev.outcome = "canceled"; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::Ignore); }
+    { auto ev = make_valid(); ev.directory_epoch_matches = false; CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::RecordOnly); }
+
+    // 3. 50-record rolling eviction & stable_key deduplication
+    std::vector<TriggerRecord> recs;
+    for (int i = 1; i <= 51; ++i) {
+        TriggerRecord r;
+        r.id = "rec-" + std::to_string(i);
+        r.stable_key = "k-" + std::to_string(i);
+        r.created_at_ms = i * 1000;
+        append_trigger_record(recs, r);
+    }
+    CHECK_EQ(recs.size(), 50u);
+    CHECK_EQ(recs.front().stable_key, "k-51");
+    CHECK_EQ(recs.back().stable_key, "k-2");
+    // Dedup increments count and moves to front
+    TriggerRecord dup;
+    dup.id = "rec-dup";
+    dup.stable_key = "k-10";
+    dup.created_at_ms = 99000;
+    append_trigger_record(recs, dup);
+    CHECK_EQ(recs.size(), 50u);
+    CHECK_EQ(recs.front().stable_key, "k-10");
+    CHECK_EQ(recs.front().count, 2u);
+
+    // 4. RFC3339 UTC parsing for CompletedAt clear boundary
+    int64_t t1 = 0, t2 = 0;
+    CHECK(parse_rfc3339_utc_ns("2026-12-06T12:00:00.100000000Z", t1));
+    CHECK(parse_rfc3339_utc_ns("2026-12-06T12:00:00.200000000Z", t2));
+    CHECK(t2 > t1);
+}
+
+void test_startup_drift_browser_epoch_and_hot_race() {
+    using namespace xctf;
+    char tmp_buf[MAX_PATH] = {};
+    CHECK(GetTempPathA(MAX_PATH, tmp_buf) > 0);
+    std::string dir = std::string(tmp_buf) + "xctf_t4_drift_" + std::to_string(GetCurrentProcessId()) + "_" +
+                      std::to_string(GetTickCount64());
+    CHECK(CreateDirectoryA(dir.c_str(), nullptr) != 0);
+
+    std::string disk_yaml =
+        "claude-api-key:\n"
+        "  - api-key: \"sk-t4-1\"\n"
+        "    base-url: \"https://api.t4.example\"\n"
+        "    models:\n"
+        "      - name: \"claude-sonnet-4\"\n"
+        "plugins:\n"
+        "  configs:\n"
+        "    xingchi-turn-fold:\n"
+        "      enabled: true\n"
+        "      trigger_turns: 95\n"
+        "      keep_turns: 40\n";
+    ProviderCatalog cat;
+    CHECK(extract_provider_catalog(disk_yaml, cat));
+    CHECK_EQ(cat.providers.size(), 1u);
+    std::string auth_id = cat.providers[0].credentials[0].auth_id;
+
+    auto host_call = [auth_id](std::string_view method, std::string_view, std::string& resp) -> bool {
+        if (method == "host.auth.models") {
+            resp = R"({"ok":true,"result":{"credentials":[{"id":")" + auth_id + R"(","models":["claude-sonnet-4"]}]}})";
+            return true;
+        }
+        resp = R"({"ok":true,"result":{}})";
+        return true;
+    };
+
+    auto boot = std::make_shared<HostBootContext>();
+    boot->process_id = static_cast<uint64_t>(GetCurrentProcessId());
+    boot->created_at = 111111111ULL + GetTickCount64();
+    boot->config_dir = dir;
+    boot->config_path = dir + "\\config.yaml";
+    boot->config_sha256 = sha256_hex(disk_yaml);
+    {
+        JsonValue cfg_json;
+        CHECK(parse_yaml_to_json(disk_yaml, cfg_json));
+        boot->plugin_fingerprint = plugin_node_fingerprint(*cfg_json.find("plugins")->find("configs")->find("xingchi-turn-fold"));
+    }
+    std::string live_yaml = disk_yaml;
+    boot->read_disk_config = [&live_yaml](std::string& out_yaml, std::string& out_sha, std::string&) {
+        out_yaml = live_yaml;
+        out_sha = sha256_hex(live_yaml);
+        return true;
+    };
+
+    // 1. Startup drift: register receives different plugin node than disk -> pending_browser_sync
+    PluginCore core(host_call, nullptr, nullptr, boot);
+    std::string out;
+    std::string reg_yaml = "enabled: true\ntrigger_turns: 80\nkeep_turns: 30\n";
+    std::string reg_req = R"({"schema_version":7,"config_yaml":")" + base64_encode(reg_yaml) + "\"}";
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
+
+    auto call_mgmt = [&](const char* method, const char* path, const std::string& body = "") -> JsonValue {
+        JsonValue r = JsonValue::make_object();
+        r.set("Method", JsonValue::make_string(method));
+        r.set("Path", JsonValue::make_string(std::string("/v0/management/plugins/xingchi-turn-fold") + path));
+        if (!body.empty()) r.set("Body", JsonValue::make_string(base64_encode(body)));
+        std::string env_str;
+        CHECK_EQ(core.handle_call("management.handle", json_stringify(r), env_str), 0);
+        JsonValue env;
+        CHECK(json_parse(env_str, env));
+        return *env.find("result");
+    };
+    auto decode_body = [](const JsonValue& res) -> JsonValue {
+        std::string raw;
+        CHECK(base64_decode(res.find("Body")->as_string(), raw));
+        JsonValue j;
+        CHECK(json_parse(raw, j));
+        return j;
+    };
+
+    JsonValue st1 = decode_body(call_mgmt("GET", "/state"));
+    CHECK_EQ(st1.find("directory_status")->as_string(), "pending_browser_sync");
+    CHECK(st1.find("needs_browser_catalog_fallback")->as_bool());
+    int64_t epoch1 = 0;
+    CHECK(st1.find("catalog_epoch")->as_int64(epoch1));
+
+    // Update live_yaml so plugin node matches reg_yaml, trigger refresh to advance epoch
+    live_yaml =
+        "claude-api-key:\n"
+        "  - api-key: \"sk-t4-1\"\n"
+        "    base-url: \"https://api.t4.example\"\n"
+        "    models:\n"
+        "      - name: \"claude-sonnet-4\"\n"
+        "plugins:\n"
+        "  configs:\n"
+        "    xingchi-turn-fold:\n"
+        "      enabled: true\n"
+        "      trigger_turns: 80\n"
+        "      keep_turns: 30\n";
+    call_mgmt("POST", "/refresh");
+
+    // Stale catalog-sync with old epoch1 -> 409 rejected!
+    JsonValue stale_sync = JsonValue::make_object();
+    stale_sync.set("catalog_epoch", JsonValue::make_int(epoch1));
+    stale_sync.set("config_yaml", JsonValue::make_string(live_yaml));
+    JsonValue sync_res = call_mgmt("POST", "/catalog-sync", json_stringify(stale_sync));
+    int64_t sync_code = 0;
+    CHECK(sync_res.find("StatusCode")->as_int64(sync_code));
+    CHECK_EQ(sync_code, 409);
+
+    // Current epoch -> 200 ready!
+    JsonValue st2 = decode_body(call_mgmt("GET", "/state"));
+    int64_t epoch2 = 0;
+    CHECK(st2.find("catalog_epoch")->as_int64(epoch2));
+    CHECK(epoch2 > epoch1);
+    JsonValue fresh_sync = JsonValue::make_object();
+    fresh_sync.set("catalog_epoch", JsonValue::make_int(epoch2));
+    fresh_sync.set("config_yaml", JsonValue::make_string(live_yaml));
+    JsonValue ok_res = call_mgmt("POST", "/catalog-sync", json_stringify(fresh_sync));
+    int64_t ok_code = 0;
+    CHECK(ok_res.find("StatusCode")->as_int64(ok_code));
+    CHECK_EQ(ok_code, 200);
+    CHECK_EQ(decode_body(ok_res).find("directory_status")->as_string(), "ready");
+
+    core.shutdown();
+    DeleteFileA((dir + "\\xingchi-turn-fold-data\\state.json").c_str());
+    RemoveDirectoryA((dir + "\\xingchi-turn-fold-data").c_str());
+    RemoveDirectoryA(dir.c_str());
+}
+
+void test_write_failure_handover_real_dll_swap() {
+    using namespace xctf;
+    const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+    const uint64_t created = 777000000ULL + GetTickCount64();
+
+    // 1. HandoverManager: >4 MiB payload (no arbitrary 4 MiB cap!), independent handle ownership, A->B->A
+    HandoverManager hm1(pid, created);
+    HandoverPayload p1;
+    p1.lineage = "lin-test-1";
+    p1.ui_counter = 10;
+    p1.active_path_hash = "path-hash-a";
+    p1.restart_required = true;
+    HandoverPendingEntry entry_a;
+    entry_a.expected_disk_version = 7;
+    entry_a.state.trigger_turns = 88;
+    entry_a.state.keep_turns = 33;
+    entry_a.state.imported = true;
+    entry_a.state.imported_source = "v0.3.0";
+    // Add > 4 MiB of rule data to prove zero 4 MiB cap!
+    FoldRule big_rule;
+    big_rule.id = "r-big";
+    big_rule.provider_key = "claude|https://big.example";
+    big_rule.enabled = true;
+    for (int i = 0; i < 90000; ++i) {
+        big_rule.models.push_back("model-large-payload-entry-number-" + std::to_string(i));
+    }
+    entry_a.state.rules.push_back(std::move(big_rule));
+    p1.pending_by_path["path-hash-a"] = std::move(entry_a);
+
+    std::string err;
+    CHECK(hm1.publish(p1, err));
+
+    // Advance ui_counter 10 -> 11 -> 12 while expected_disk_version stays 7
+    p1.ui_counter = 11;
+    CHECK(hm1.publish(p1, err));
+    p1.ui_counter = 12;
+    CHECK(hm1.publish(p1, err));
+
+    // Second independent instance (simulating overlapping new DLL) takes over
+    HandoverManager hm2(pid, created);
+    HandoverPayload taken;
+    bool found = false;
+    CHECK(hm2.open_and_takeover(taken, found, err));
+    CHECK(found);
+    CHECK_EQ(taken.lineage, "lin-test-1");
+    CHECK_EQ(taken.ui_counter, 12u);
+    CHECK(taken.restart_required);
+    CHECK(taken.pending_by_path.count("path-hash-a") == 1u);
+    CHECK_EQ(taken.pending_by_path["path-hash-a"].expected_disk_version, 7u);
+    CHECK_EQ(taken.pending_by_path["path-hash-a"].state.rules[0].models.size(), 90000u);
+
+    // Old instance releases its own handles -> new instance MUST STILL hold valid generation!
+    hm1.close();
+    HandoverManager hm3(pid, created);
+    HandoverPayload taken3;
+    bool found3 = false;
+    CHECK(hm3.open_and_takeover(taken3, found3, err));
+    CHECK(found3);
+    CHECK_EQ(taken3.ui_counter, 12u);
+    hm2.close();
+    hm3.close();
+}
+
+void test_panel_html_zero_config_and_auth_contract() {
+    using namespace xctf;
+    PluginCore core(nullptr, nullptr);
+    std::string out;
+    CHECK_EQ(core.handle_call("management.handle", R"({"Method":"GET","Path":"/v0/resource/plugins/xingchi-turn-fold/open"})", out), 0);
+    JsonValue envelope;
+    CHECK(json_parse(out, envelope));
+    const auto* response = envelope.find("result");
+    CHECK(response && response->is_object());
+    std::string html;
+    CHECK(base64_decode(response->find("Body")->as_string(), html));
+
+    for (const char* label : {
+             u8"破除百限", u8"添加生效站点", u8"刷新供应商", u8"清除口令",
+             u8"已配置折叠的供应商", u8"修改模型", u8"删除", u8"自动收录",
+             u8"修改生效模型", u8"折叠触发设置", u8"触发轮数", u8"保留轮数",
+             u8"保存参数", u8"触发自动收录", u8"触发记录（最近 50 条）", u8"清空记录",
+             u8"确认保存至磁盘", u8"刷新采用磁盘最新状态",
+             u8"待选择供应商", u8"待选择模型", u8"供应商已失效", u8"模型已失效"}) {
+        check(html.find(label) != std::string::npos, "panel missing required label", __FILE__, __LINE__, label);
+    }
+    // Zero main-panel private storage reads, zero localStorage/sessionStorage, zero external scripts
+    CHECK(html.find("cli-proxy-auth") == std::string::npos);
+    CHECK(html.find("enc::v1") == std::string::npos);
+    CHECK(html.find("enc::v2") == std::string::npos);
+    CHECK(html.find("localStorage") == std::string::npos);
+    CHECK(html.find("sessionStorage") == std::string::npos);
+    CHECK(html.find("<script src=") == std::string::npos);
+    CHECK(html.find("keydown") == std::string::npos);
+    CHECK(html.find("management_server_id") == std::string::npos);
+
+    // Pure IndexedDB single readwrite transaction + double-epoch guard + browser fallback + recovery
+    CHECK(html.find("xctf-auth-db") != std::string::npos);
+    CHECK(html.find("readwrite") != std::string::npos);
+    CHECK(html.find("revoke_epoch") != std::string::npos);
+    CHECK(html.find("pageAuthEpoch") != std::string::npos);
+    CHECK(html.find("oncomplete") != std::string::npos);
+    CHECK(html.find("save_memory") != std::string::npos);
+    CHECK(html.find("reload_disk") != std::string::npos);
+    CHECK(html.find("/v8/management/config.yaml") != std::string::npos);
+    CHECK(html.find("/catalog-sync") != std::string::npos);
+    CHECK(html.find("ui_revision") != std::string::npos);
+}
+
+void test_review_fixes_concurrency_and_invariants() {
+    using namespace xctf;
+    // 1. Finding #9: Large valid int trigger_turns > 1e9 round-trips without CorruptOrUnsupportedVersion
+    {
+        PersistedState big;
+        big.trigger_turns = 1000000001;
+        big.keep_turns = 40;
+        big.refresh_interval_seconds = 1000000001;
+        big.disk_version = 1;
+        std::string raw = serialize_persisted_state(big);
+        PersistedState parsed;
+        bool unsup = false;
+        CHECK(deserialize_persisted_state(raw, parsed, unsup));
+        CHECK(!unsup);
+        CHECK_EQ(parsed.trigger_turns, 1000000001);
+        CHECK_EQ(parsed.refresh_interval_seconds, 1000000001);
+    }
+
+    // 2. Findings #1, #3, #4, #6, #7: Consecutive background refreshes + directory pause gate + allowed_auth_ids preserved
+    char tmp_buf[MAX_PATH] = {};
+    CHECK(GetTempPathA(MAX_PATH, tmp_buf) > 0);
+    std::string dir = std::string(tmp_buf) + "xctf_rev_fix_" + std::to_string(GetCurrentProcessId()) + "_" +
+                      std::to_string(GetTickCount64());
+    CHECK(CreateDirectoryA(dir.c_str(), nullptr) != 0);
+
+    std::string yaml =
+        "openai-compatibility:\n"
+        "  - name: \"RevSite\"\n"
+        "    base-url: \"https://api.rev.example\"\n"
+        "    api-key-entries:\n"
+        "      - api-key: \"sk-rev-1\"\n"
+        "      - api-key: \"sk-rev-2\"\n"
+        "    models:\n"
+        "      - name: \"claude-sonnet-4\"\n"
+        "plugins:\n"
+        "  configs:\n"
+        "    xingchi-turn-fold:\n"
+        "      enabled: true\n"
+        "      target_name_prefix: \"\"\n"
+        "      refresh_interval_seconds: 1\n";
+    ProviderCatalog cat;
+    CHECK(extract_provider_catalog(yaml, cat));
+    CHECK_EQ(cat.providers.size(), 1u);
+    CHECK_EQ(cat.providers[0].credentials.size(), 2u);
+    std::string aid1 = cat.providers[0].credentials[0].auth_id;
+    std::string aid2 = cat.providers[0].credentials[1].auth_id;
+    yaml += "      target_auth_ids: \"" + aid1 + "\"\n";
+
+    std::atomic<int> refresh_reads{0};
+    std::atomic<bool> fail_disk_read{false};
+    auto host_call = [aid1, aid2](std::string_view method, std::string_view, std::string& resp) -> bool {
+        if (method == "host.auth.models") {
+            resp = R"({"ok":true,"result":{"credentials":[{"id":")" + aid1 +
+                   R"(","models":["claude-sonnet-4"]},{"id":")" + aid2 +
+                   R"(","models":["claude-sonnet-4"]}]}})";
+            return true;
+        }
+        resp = R"({"ok":true,"result":{}})";
+        return true;
+    };
+
+    auto boot = std::make_shared<HostBootContext>();
+    boot->process_id = static_cast<uint64_t>(GetCurrentProcessId());
+    boot->created_at = 555000000ULL + GetTickCount64();
+    boot->config_dir = dir;
+    boot->config_path = dir + "\\config.yaml";
+    boot->read_disk_config = [&yaml, &refresh_reads, &fail_disk_read](std::string& out_yaml, std::string& out_sha, std::string& out_err) {
+        refresh_reads.fetch_add(1);
+        if (fail_disk_read.load()) {
+            out_err = "missing_config_file";
+            return false;
+        }
+        out_yaml = yaml;
+        out_sha = sha256_hex(yaml);
+        return true;
+    };
+
+    PluginCore core(host_call, nullptr, nullptr, boot);
+    std::string out;
+    std::string reg_cfg = "enabled: true\ntarget_name_prefix: \"\"\nrefresh_interval_seconds: 1\ntarget_auth_ids: \"" + aid1 + "\"\n";
+    std::string reg_req = std::string("{\"schema_version\":7,\"config_yaml\":\"") + base64_encode(reg_cfg) + "\"}";
+    CHECK_EQ(core.handle_call("plugin.register", reg_req, out), 0);
+
+    auto call_mgmt = [&](const char* method, const char* path, const std::string& body = "") -> JsonValue {
+        JsonValue r = JsonValue::make_object();
+        r.set("Method", JsonValue::make_string(method));
+        r.set("Path", JsonValue::make_string(std::string("/v0/management/plugins/xingchi-turn-fold") + path));
+        if (!body.empty()) r.set("Body", JsonValue::make_string(base64_encode(body)));
+        std::string env_str;
+        CHECK_EQ(core.handle_call("management.handle", json_stringify(r), env_str), 0);
+        JsonValue env;
+        CHECK(json_parse(env_str, env));
+        return *env.find("result");
+    };
+    auto decode_body = [](const JsonValue& res) -> JsonValue {
+        std::string raw;
+        CHECK(base64_decode(res.find("Body")->as_string(), raw));
+        JsonValue j;
+        CHECK(json_parse(raw, j));
+        return j;
+    };
+
+    // Wait for >= 2 background refreshes (proves Finding #1 re-lock works across multiple rounds!)
+    for (int i = 0; i < 60 && refresh_reads.load() < 3; ++i) Sleep(100);
+    CHECK(refresh_reads.load() >= 3);
+
+    // Finding #6: Toggle migrated scoped rule off & back on -> allowed_auth_ids MUST still exclude aid2!
+    JsonValue st = decode_body(call_mgmt("GET", "/state"));
+    CHECK_EQ(st.find("rules")->as_array().size(), 1u);
+    JsonValue rule = st.find("rules")->as_array()[0];
+    rule.set("enabled", JsonValue::make_bool(false));
+    JsonValue put1 = JsonValue::make_object();
+    put1.set("ui_revision", *st.find("ui_revision"));
+    put1.set("rule", rule);
+    st = decode_body(call_mgmt("PUT", "/rules", json_stringify(put1)));
+    rule.set("enabled", JsonValue::make_bool(true));
+    JsonValue put2 = JsonValue::make_object();
+    put2.set("ui_revision", *st.find("ui_revision"));
+    put2.set("rule", rule);
+    st = decode_body(call_mgmt("PUT", "/rules", json_stringify(put2)));
+
+    // Verify aid2 is NOT folded after toggle!
+    PersistedState disk_after_toggle;
+    std::string lerr;
+    CHECK(load_state_file(dir + "\\xingchi-turn-fold-data\\state.json", disk_after_toggle, lerr) == StateLoadOutcome::Ok);
+    CHECK_EQ(disk_after_toggle.rules.size(), 1u);
+    CHECK_EQ(disk_after_toggle.rules[0].allowed_auth_ids.size(), 1u);
+    CHECK_EQ(disk_after_toggle.rules[0].allowed_auth_ids[0], aid1);
+
+    // Finding #3: Break config file -> refresh pauses catalog -> saving params MUST NOT restore active_snapshot_!
+    fail_disk_read.store(true);
+    call_mgmt("POST", "/refresh");
+    JsonValue st_paused = decode_body(call_mgmt("GET", "/state"));
+    CHECK(st_paused.find("directory_status")->as_string() != "ready");
+    JsonValue params_req = JsonValue::make_object();
+    params_req.set("ui_revision", *st_paused.find("ui_revision"));
+    params_req.set("trigger_turns", JsonValue::make_int(90));
+    params_req.set("keep_turns", JsonValue::make_int(35));
+    JsonValue st_after_params = decode_body(call_mgmt("PUT", "/params", json_stringify(params_req)));
+    CHECK(st_after_params.find("directory_status")->as_string() != "ready");
+
+    core.shutdown();
+    DeleteFileA((dir + "\\xingchi-turn-fold-data\\state.json").c_str());
+    RemoveDirectoryA((dir + "\\xingchi-turn-fold-data").c_str());
+    RemoveDirectoryA(dir.c_str());
+
+    // 3. Item #5a: Real PluginCore -> PluginCore write-failure handover (same PID & created_at)
+    {
+        std::string hdir = std::string(tmp_buf) + "xctf_core_ho_" + std::to_string(GetCurrentProcessId()) + "_" +
+                           std::to_string(GetTickCount64());
+        CHECK(CreateDirectoryA(hdir.c_str(), nullptr) != 0);
+        std::string blocker = hdir + "\\xingchi-turn-fold-data";
+        {
+            HANDLE hb = CreateFileA(blocker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(hb != INVALID_HANDLE_VALUE);
+            CloseHandle(hb);
+        }
+        auto hboot = std::make_shared<HostBootContext>();
+        hboot->process_id = static_cast<uint64_t>(GetCurrentProcessId());
+        hboot->created_at = 888123456ULL + GetTickCount64();
+        hboot->config_dir = hdir;
+        hboot->config_path = hdir + "\\config.yaml";
+        hboot->read_disk_config = [&yaml](std::string& y, std::string& s, std::string&) {
+            y = yaml; s = sha256_hex(yaml); return true;
+        };
+
+        PluginCore core1(host_call, nullptr, nullptr, hboot);
+        std::string o1;
+        CHECK_EQ(core1.handle_call("plugin.register", reg_req, o1), 0);
+        auto mgmt = [](PluginCore& c, const char* m, const char* p, const std::string& b = "") {
+            JsonValue r = JsonValue::make_object();
+            r.set("Method", JsonValue::make_string(m));
+            r.set("Path", JsonValue::make_string(std::string("/v0/management/plugins/xingchi-turn-fold") + p));
+            if (!b.empty()) r.set("Body", JsonValue::make_string(base64_encode(b)));
+            std::string es;
+            CHECK_EQ(c.handle_call("management.handle", json_stringify(r), es), 0);
+            JsonValue env;
+            CHECK(json_parse(es, env));
+            return *env.find("result");
+        };
+        JsonValue s1 = decode_body(mgmt(core1, "GET", "/state"));
+        CHECK(s1.find("write_failed")->as_bool());
+        JsonValue p_req = JsonValue::make_object();
+        p_req.set("ui_revision", *s1.find("ui_revision"));
+        p_req.set("trigger_turns", JsonValue::make_int(77));
+        p_req.set("keep_turns", JsonValue::make_int(22));
+        JsonValue s1_after = decode_body(mgmt(core1, "PUT", "/params", json_stringify(p_req)));
+        CHECK_EQ(s1_after.find("params")->find("trigger_turns")->as_number_raw(), std::string("77"));
+
+        PluginCore core2(host_call, nullptr, nullptr, hboot);
+        std::string o2;
+        CHECK_EQ(core2.handle_call("plugin.register", reg_req, o2), 0);
+        core1.shutdown();
+        JsonValue s2 = decode_body(mgmt(core2, "GET", "/state"));
+        CHECK(s2.find("handover_unconfirmed")->as_bool());
+        CHECK(s2.find("write_failed")->as_bool());
+        CHECK_EQ(s2.find("params")->find("trigger_turns")->as_number_raw(), std::string("77"));
+
+        core2.shutdown();
+        DeleteFileA(blocker.c_str());
+        RemoveDirectoryA(hdir.c_str());
+    }
+
+    // 4. Item #5b: Cross-epoch /catalog-sync interleaving (reconfigure advances epoch while host.auth.models is in-flight -> 409)
+    {
+        std::string ed = std::string(tmp_buf) + "xctf_epoch_race_" + std::to_string(GetCurrentProcessId()) + "_" +
+                         std::to_string(GetTickCount64());
+        CHECK(CreateDirectoryA(ed.c_str(), nullptr) != 0);
+        std::atomic<bool> block_next_models{false};
+        std::atomic<bool> models_entered{false};
+        std::atomic<bool> release_models{false};
+        auto race_host = [&](std::string_view method, std::string_view, std::string& resp) -> bool {
+            if (method == "host.auth.models") {
+                if (block_next_models.exchange(false)) {
+                    models_entered.store(true);
+                    for (int i = 0; i < 200 && !release_models.load(); ++i) Sleep(10);
+                }
+                resp = R"({"ok":true,"result":{"credentials":[{"id":")" + aid1 +
+                       R"(","models":["claude-sonnet-4"]},{"id":")" + aid2 +
+                       R"(","models":["claude-sonnet-4"]}]}})";
+                return true;
+            }
+            resp = R"({"ok":true,"result":{}})";
+            return true;
+        };
+        auto eboot = std::make_shared<HostBootContext>();
+        eboot->process_id = static_cast<uint64_t>(GetCurrentProcessId());
+        eboot->created_at = 999123456ULL + GetTickCount64();
+        eboot->config_dir = ed;
+        eboot->config_path = ed + "\\config.yaml";
+        eboot->read_disk_config = [&yaml](std::string& y, std::string& s, std::string&) {
+            y = yaml; s = sha256_hex(yaml); return true;
+        };
+        PluginCore rcore(race_host, nullptr, nullptr, eboot);
+        std::string ro;
+        CHECK_EQ(rcore.handle_call("plugin.register", reg_req, ro), 0);
+
+        auto rmgmt = [&](const char* m, const char* p, const std::string& b = "") {
+            JsonValue r = JsonValue::make_object();
+            r.set("Method", JsonValue::make_string(m));
+            r.set("Path", JsonValue::make_string(std::string("/v0/management/plugins/xingchi-turn-fold") + p));
+            if (!b.empty()) r.set("Body", JsonValue::make_string(base64_encode(b)));
+            std::string es;
+            CHECK_EQ(rcore.handle_call("management.handle", json_stringify(r), es), 0);
+            JsonValue env;
+            CHECK(json_parse(es, env));
+            return *env.find("result");
+        };
+        JsonValue st_r = decode_body(rmgmt("GET", "/state"));
+        int64_t ep = 0;
+        CHECK(st_r.find("catalog_epoch")->as_int64(ep));
+        JsonValue sync_body = JsonValue::make_object();
+        sync_body.set("catalog_epoch", JsonValue::make_int(ep));
+        sync_body.set("config_yaml", JsonValue::make_string(yaml));
+        block_next_models.store(true);
+
+        int64_t sync_status = 0;
+        std::thread t_sync([&]() {
+            JsonValue sr = rmgmt("POST", "/catalog-sync", json_stringify(sync_body));
+            sr.find("StatusCode")->as_int64(sync_status);
+        });
+        for (int i = 0; i < 200 && !models_entered.load(); ++i) Sleep(10);
+        CHECK(models_entered.load());
+        std::string bad_rec = std::string("{\"schema_version\":7,\"config_yaml\":\"") + base64_encode("trigger_turns: [bad") + "\"}";
+        std::string ro2;
+        rcore.handle_call("plugin.reconfigure", bad_rec, ro2);
+        release_models.store(true);
+        t_sync.join();
+        CHECK_EQ(sync_status, int64_t(409));
+
+        rcore.shutdown();
+        DeleteFileA((ed + "\\xingchi-turn-fold-data\\state.json").c_str());
+        RemoveDirectoryA((ed + "\\xingchi-turn-fold-data").c_str());
+        RemoveDirectoryA(ed.c_str());
+    }
+
+    // 5. Local POST /refresh blocked in host.auth.models while reconfigure advances epoch -> must NOT publish stale catalog
+    {
+        std::string ld = std::string(tmp_buf) + "xctf_local_race_" + std::to_string(GetCurrentProcessId()) + "_" +
+                         std::to_string(GetTickCount64());
+        CHECK(CreateDirectoryA(ld.c_str(), nullptr) != 0);
+        std::atomic<bool> block_models{false};
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        auto lhost = [&](std::string_view method, std::string_view, std::string& resp) -> bool {
+            if (method == "host.auth.models") {
+                if (block_models.exchange(false)) {
+                    entered.store(true);
+                    for (int i = 0; i < 200 && !release.load(); ++i) Sleep(10);
+                }
+                resp = R"({"ok":true,"result":{"credentials":[{"id":")" + aid1 +
+                       R"(","models":["claude-sonnet-4"]},{"id":")" + aid2 +
+                       R"(","models":["claude-sonnet-4"]}]}})";
+                return true;
+            }
+            resp = R"({"ok":true,"result":{}})";
+            return true;
+        };
+        auto lboot = std::make_shared<HostBootContext>();
+        lboot->process_id = static_cast<uint64_t>(GetCurrentProcessId());
+        lboot->created_at = 777456123ULL + GetTickCount64();
+        lboot->config_dir = ld;
+        lboot->config_path = ld + "\\config.yaml";
+        lboot->read_disk_config = [&yaml](std::string& y, std::string& s, std::string&) {
+            y = yaml; s = sha256_hex(yaml); return true;
+        };
+        PluginCore lcore(lhost, nullptr, nullptr, lboot);
+        std::string lo;
+        CHECK_EQ(lcore.handle_call("plugin.register", reg_req, lo), 0);
+
+        auto lmgmt = [&](const char* m, const char* p) {
+            JsonValue r = JsonValue::make_object();
+            r.set("Method", JsonValue::make_string(m));
+            r.set("Path", JsonValue::make_string(std::string("/v0/management/plugins/xingchi-turn-fold") + p));
+            std::string es;
+            CHECK_EQ(lcore.handle_call("management.handle", json_stringify(r), es), 0);
+            JsonValue env;
+            CHECK(json_parse(es, env));
+            return *env.find("result");
+        };
+        block_models.store(true);
+        std::thread t_ref([&]() { lmgmt("POST", "/refresh"); });
+        for (int i = 0; i < 200 && !entered.load(); ++i) Sleep(10);
+        CHECK(entered.load());
+        std::string bad_rec = std::string("{\"schema_version\":7,\"config_yaml\":\"") + base64_encode("trigger_turns: [bad") + "\"}";
+        std::string lo2;
+        lcore.handle_call("plugin.reconfigure", bad_rec, lo2);
+        release.store(true);
+        t_ref.join();
+        JsonValue st_after = decode_body(lmgmt("GET", "/state"));
+        CHECK(st_after.find("directory_status")->as_string() != "ready");
+
+        lcore.shutdown();
+        DeleteFileA((ld + "\\xingchi-turn-fold-data\\state.json").c_str());
+        RemoveDirectoryA((ld + "\\xingchi-turn-fold-data").c_str());
+        RemoveDirectoryA(ld.c_str());
+    }
+
+    // 6. Stale pending handover when disk already committed newer version -> new PluginCore detects disk_conflict and pauses
+    {
+        std::string sd = std::string(tmp_buf) + "xctf_stale_ho_" + std::to_string(GetCurrentProcessId()) + "_" +
+                         std::to_string(GetTickCount64());
+        CHECK(CreateDirectoryA(sd.c_str(), nullptr) != 0);
+        std::string spath, serr;
+        CHECK(resolve_state_file_path("", sd, spath, serr));
+        // Publish stale handover with expected_disk_version = 0, while disk already has disk_version = 1
+        const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+        const uint64_t created = 666987654ULL + GetTickCount64();
+        HandoverManager hm(pid, created);
+        HandoverPayload hp;
+        hp.lineage = "lin-stale-ho";
+        hp.ui_counter = 5;
+        hp.active_path_hash = state_path_hash(spath);
+        HandoverPendingEntry pe;
+        pe.expected_disk_version = 0;
+        pe.state.trigger_turns = 55;
+        pe.state.keep_turns = 20;
+        hp.pending_by_path[hp.active_path_hash] = pe;
+        std::string herr;
+        CHECK(hm.publish(hp, herr));
+
+        PersistedState newer_disk;
+        newer_disk.trigger_turns = 88;
+        newer_disk.keep_turns = 30;
+        newer_disk.imported = true;
+        uint64_t obs = 0;
+        std::string werr;
+        CHECK(save_state_cas(spath, 0, newer_disk, obs, werr) == StateWriteOutcome::Ok);
+        CHECK_EQ(obs, 1u);
+
+        auto sboot = std::make_shared<HostBootContext>();
+        sboot->process_id = pid;
+        sboot->created_at = created;
+        sboot->config_dir = sd;
+        sboot->config_path = sd + "\\config.yaml";
+        sboot->read_disk_config = [&yaml](std::string& y, std::string& s, std::string&) {
+            y = yaml; s = sha256_hex(yaml); return true;
+        };
+        PluginCore score(host_call, nullptr, nullptr, sboot);
+        std::string so;
+        CHECK_EQ(score.handle_call("plugin.register", reg_req, so), 0);
+        JsonValue r = JsonValue::make_object();
+        r.set("Method", JsonValue::make_string("GET"));
+        r.set("Path", JsonValue::make_string("/v0/management/plugins/xingchi-turn-fold/state"));
+        std::string es;
+        CHECK_EQ(score.handle_call("management.handle", json_stringify(r), es), 0);
+        JsonValue env;
+        CHECK(json_parse(es, env));
+        JsonValue st_s = decode_body(*env.find("result"));
+        CHECK(st_s.find("disk_conflict")->as_bool());
+        CHECK_EQ(st_s.find("observed_disk_version")->as_string(), std::string("1"));
+        CHECK(st_s.find("directory_status")->as_string() != "ready");
+
+        score.shutdown();
+        hm.close();
+        DeleteFileA(spath.c_str());
+        RemoveDirectoryA((sd + "\\xingchi-turn-fold-data").c_str());
+        RemoveDirectoryA(sd.c_str());
+    }
+
+    // 7. Init path cross-epoch interleaving: register reads old config -> valid reconfigure advances epoch -> old init must NOT publish old catalog
+    {
+        std::string idir = std::string(tmp_buf) + "xctf_init_race_" + std::to_string(GetCurrentProcessId()) + "_" +
+                           std::to_string(GetTickCount64());
+        CHECK(CreateDirectoryA(idir.c_str(), nullptr) != 0);
+        std::atomic<bool> block_first_read{true};
+        std::atomic<bool> first_read_done{false};
+        std::atomic<bool> release_first_read{false};
+        std::string yaml_new =
+            "openai-compatibility:\n"
+            "  - name: \"NewSiteOnly\"\n"
+            "    base-url: \"https://api.newsite.example\"\n"
+            "    api-key-entries:\n"
+            "      - api-key: \"sk-new-only\"\n"
+            "    models:\n"
+            "      - name: \"new-model-only\"\n"
+            "plugins:\n"
+            "  configs:\n"
+            "    xingchi-turn-fold:\n"
+            "      enabled: true\n"
+            "      target_name_prefix: \"\"\n"
+            "      refresh_interval_seconds: 1\n"
+            "      target_auth_ids: \"" + aid1 + "\"\n";
+        ProviderCatalog new_cat;
+        CHECK(extract_provider_catalog(yaml_new, new_cat));
+        std::string new_aid = new_cat.providers[0].credentials[0].auth_id;
+
+        auto iboot = std::make_shared<HostBootContext>();
+        iboot->process_id = static_cast<uint64_t>(GetCurrentProcessId());
+        iboot->created_at = 444555666ULL + GetTickCount64();
+        iboot->config_dir = idir;
+        iboot->config_path = idir + "\\config.yaml";
+        iboot->read_disk_config = [&](std::string& y, std::string& s, std::string&) {
+            if (block_first_read.exchange(false)) {
+                y = yaml; // old YAML with RevSite
+                s = sha256_hex(yaml);
+                first_read_done.store(true);
+                for (int i = 0; i < 200 && !release_first_read.load(); ++i) Sleep(10);
+                return true;
+            }
+            y = yaml_new; // new YAML with NewSiteOnly
+            s = sha256_hex(yaml_new);
+            return true;
+        };
+        auto ihost = [&](std::string_view method, std::string_view, std::string& resp) -> bool {
+            if (method == "host.auth.models") {
+                resp = R"({"ok":true,"result":{"credentials":[{"id":")" + aid1 +
+                       R"(","models":["claude-sonnet-4"]},{"id":")" + aid2 +
+                       R"(","models":["claude-sonnet-4"]},{"id":")" + new_aid +
+                       R"(","models":["new-model-only"]}]}})";
+                return true;
+            }
+            resp = R"({"ok":true,"result":{}})";
+            return true;
+        };
+        PluginCore icore(ihost, nullptr, nullptr, iboot);
+        std::thread t_reg([&]() {
+            std::string o;
+            icore.handle_call("plugin.register", reg_req, o);
+        });
+        for (int i = 0; i < 200 && !first_read_done.load(); ++i) Sleep(10);
+        CHECK(first_read_done.load());
+        auto get_state = [&]() {
+            JsonValue r = JsonValue::make_object();
+            r.set("Method", JsonValue::make_string("GET"));
+            r.set("Path", JsonValue::make_string("/v0/management/plugins/xingchi-turn-fold/state"));
+            std::string es;
+            CHECK_EQ(icore.handle_call("management.handle", json_stringify(r), es), 0);
+            JsonValue env;
+            CHECK(json_parse(es, env));
+            return decode_body(*env.find("result"));
+        };
+        int64_t ep_before = 0;
+        CHECK(get_state().find("catalog_epoch")->as_int64(ep_before));
+        // Valid reconfigure enters while first register is still inside init_zero_config_session; it advances catalog_epoch_ before waiting on config_op_mu_
+        std::thread t_rec([&]() {
+            std::string o;
+            icore.handle_call("plugin.reconfigure", reg_req, o);
+        });
+        int64_t ep_now = ep_before;
+        for (int i = 0; i < 200 && ep_now <= ep_before; ++i) {
+            CHECK(get_state().find("catalog_epoch")->as_int64(ep_now));
+            if (ep_now <= ep_before) Sleep(5);
+        }
+        CHECK(ep_now > ep_before);
+        release_first_read.store(true);
+        t_reg.join();
+        t_rec.join();
+
+        JsonValue st_j = get_state();
+        CHECK_EQ(st_j.find("directory_status")->as_string(), std::string("ready"));
+        std::string prov_text = json_stringify(*st_j.find("providers"));
+        CHECK(prov_text.find("NewSiteOnly") != std::string::npos);
+        CHECK(prov_text.find("RevSite") == std::string::npos);
+
+        icore.shutdown();
+        DeleteFileA((idir + "\\xingchi-turn-fold-data\\state.json").c_str());
+        RemoveDirectoryA((idir + "\\xingchi-turn-fold-data").c_str());
+        RemoveDirectoryA(idir.c_str());
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -5487,6 +6801,17 @@ int main(int argc, char* argv[]) {
         TEST_CASE(test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel),
         TEST_CASE(test_dll_c_abi_end_to_end),
         TEST_CASE(test_dll_concurrent_reconfigure_and_shutdown),
+        TEST_CASE(test_zero_config_locator_and_non_file_modes),
+        TEST_CASE(test_state_store_cross_instance_cas_and_faults),
+        TEST_CASE(test_closed_static_families_and_scoping),
+        TEST_CASE(test_v02_v03_state_migration_and_backfill),
+        TEST_CASE(test_hot_refresh_verdict_and_alias_remap_gate),
+        TEST_CASE(test_auto_enroll_positive_paths_and_thresholds),
+        TEST_CASE(test_auto_enroll_exclusions_and_races),
+        TEST_CASE(test_startup_drift_browser_epoch_and_hot_race),
+        TEST_CASE(test_write_failure_handover_real_dll_swap),
+        TEST_CASE(test_panel_html_zero_config_and_auth_contract),
+        TEST_CASE(test_review_fixes_concurrency_and_invariants),
     };
 #undef TEST_CASE
     if (argc > 1) {

@@ -76,10 +76,21 @@ PluginCore::PluginCore(HostCallFn host_call, ClockFn clock_fn, LocalHttpGetFn ht
         auto_refresh_dirty_ = false;
     });
     if (boot_ && boot_->save_process_marker) {
-        restart_required_ = !boot_->previous_process_marker.empty() &&
-            !startup_evidence_matches(*boot_, "\"" + boot_->config_sha256 + "\"", boot_->plugin_fingerprint);
+        const auto& prev = boot_->previous_process_marker;
+        const bool prev_restart = prev.size() >= 8 && prev.compare(prev.size() - 8, 8, ":restart") == 0;
+        const bool is_zero_cfg_boot = boot_->is_non_file_mode || boot_->read_disk_config || !boot_->config_dir.empty();
+        if (is_zero_cfg_boot) {
+            restart_required_ = prev_restart;
+        } else {
+            restart_required_ = !prev.empty() &&
+                !startup_evidence_matches(*boot_, "\"" + boot_->config_sha256 + "\"", boot_->plugin_fingerprint);
+        }
         process_marker_ok_ = boot_->save_process_marker(restart_required_ ? "restart" : "seen");
     }
+    if (boot_ && boot_->process_id != 0 && boot_->created_at != 0) {
+        handover_ = std::make_unique<HandoverManager>(boot_->process_id, boot_->created_at);
+    }
+    state_lineage_ = new_lineage_uuid();
 }
 
 PluginCore::~PluginCore() {
@@ -132,6 +143,9 @@ void PluginCore::shutdown() {
     refresh_cv_.notify_all();
     if (thread_to_join.joinable()) {
         thread_to_join.join();
+    }
+    if (handover_) {
+        handover_->close();
     }
 }
 
@@ -197,9 +211,33 @@ void PluginCore::refresh_loop() noexcept {
                     if (shutdown_requested_) {
                         return;
                     }
-                    if (!lifecycle_valid_ || !config_client_->enabled()) {
+                    if (!lifecycle_valid_ || (!zero_config_mode_ && !config_client_->enabled())) {
                         refresh_cv_.wait(lk, [this]() {
-                            return shutdown_requested_ || (lifecycle_valid_ && config_client_->enabled());
+                            return shutdown_requested_ || (lifecycle_valid_ && (zero_config_mode_ || config_client_->enabled()));
+                        });
+                        continue;
+                    }
+                    if (zero_config_mode_) {
+                        if (boot_ && boot_->is_non_file_mode) {
+                            refresh_cv_.wait(lk, [this]() { return shutdown_requested_; });
+                            continue;
+                        }
+                        int64_t now = now_seconds_nothrow();
+                        if (auto_refresh_dirty_ || now >= next_refresh_at_) {
+                            auto_refresh_dirty_ = false;
+                            lk.unlock();
+                            run_local_catalog_refresh();
+                            lk.lock();
+                            if (shutdown_requested_) return;
+                            bool is_ready = active_snapshot_ && active_snapshot_->ready;
+                            int interval = is_ready ? std::max(1, state_.refresh_interval_seconds) : 1;
+                            next_refresh_at_ = now_seconds_nothrow() + interval;
+                            continue;
+                        }
+                        int64_t remain_sec = next_refresh_at_ - now;
+                        if (remain_sec < 1) remain_sec = 1;
+                        refresh_cv_.wait_for(lk, std::chrono::seconds(remain_sec), [this]() {
+                            return shutdown_requested_ || auto_refresh_dirty_;
                         });
                         continue;
                     }
@@ -429,8 +467,8 @@ std::string PluginCore::build_register_result_json() const {
     result.set("schema_version", JsonValue::make_uint(kPluginSchemaVersion));
 
     JsonValue meta = JsonValue::make_object();
-    meta.set("Name", JsonValue::make_string("xingchi-turn-fold"));
-    meta.set("Version", JsonValue::make_string("0.3.0"));
+    meta.set("Name", JsonValue::make_string(u8"破除百限"));
+    meta.set("Version", JsonValue::make_string("0.4.0"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
@@ -438,50 +476,10 @@ std::string PluginCore::build_register_result_json() const {
     JsonValue fields = JsonValue::make_array();
     {
         JsonValue f = JsonValue::make_object();
-        f.set("Name", JsonValue::make_string("target_host"));
-        f.set("Type", JsonValue::make_string("string"));
-        f.set("Default", JsonValue::make_string("api.xingchiapi.com"));
-        f.set("Description", JsonValue::make_string(u8"生效的上游 base-url 主机名（精确匹配）"));
-        fields.as_array().push_back(std::move(f));
-    }
-    {
-        JsonValue f = JsonValue::make_object();
-        f.set("Name", JsonValue::make_string("target_auth_ids"));
+        f.set("Name", JsonValue::make_string("data-dir"));
         f.set("Type", JsonValue::make_string("string"));
         f.set("Default", JsonValue::make_string(""));
-        f.set("Description", JsonValue::make_string(u8"手填生效凭据编号列表（逗号分隔，与自动识别名单合并生效）"));
-        fields.as_array().push_back(std::move(f));
-    }
-    {
-        JsonValue f = JsonValue::make_object();
-        f.set("Name", JsonValue::make_string("target_name_prefix"));
-        f.set("Type", JsonValue::make_string("string"));
-        f.set("Default", JsonValue::make_string(u8"星驰API"));
-        f.set("Description", JsonValue::make_string(u8"自动识别的 AI 供应商名称前缀（留空关闭自动识别）"));
-        fields.as_array().push_back(std::move(f));
-    }
-    {
-        JsonValue f = JsonValue::make_object();
-        f.set("Name", JsonValue::make_string("management_url"));
-        f.set("Type", JsonValue::make_string("string"));
-        f.set("Default", JsonValue::make_string("http://127.0.0.1:8317"));
-        f.set("Description", JsonValue::make_string(u8"本机 CPA 管理接口地址（直连绕过全局代理）"));
-        fields.as_array().push_back(std::move(f));
-    }
-    {
-        JsonValue f = JsonValue::make_object();
-        f.set("Name", JsonValue::make_string("management_key"));
-        f.set("Type", JsonValue::make_string("string"));
-        f.set("Default", JsonValue::make_string(""));
-        f.set("Description", JsonValue::make_string(u8"配置的 CPA 管理口令，仅用于已校验目标的配置读取与本插件条件保存，不返回历史折叠页或日志"));
-        fields.as_array().push_back(std::move(f));
-    }
-    {
-        JsonValue f = JsonValue::make_object();
-        f.set("Name", JsonValue::make_string("management_server_id"));
-        f.set("Type", JsonValue::make_string("string"));
-        f.set("Default", JsonValue::make_string(""));
-        f.set("Description", JsonValue::make_string(u8"目标 CPA 实例编号：从可信 CPA 配置页核实后填写，缺失不连接，错误锁定至修正"));
+        f.set("Description", JsonValue::make_string(u8"独立状态文件目录（留空默认使用 CPA 配置目录）"));
         fields.as_array().push_back(std::move(f));
     }
     {
@@ -513,6 +511,8 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue caps = JsonValue::make_object();
     caps.set("request_interceptor", JsonValue::make_bool(true));
+    caps.set("response_stream_interceptor", JsonValue::make_bool(true));
+    caps.set("websocket_response_observer", JsonValue::make_bool(true));
     caps.set("request_lifecycle_plugin", JsonValue::make_bool(true));
     caps.set("management_api", JsonValue::make_bool(true));
     caps.set("request_interceptor_omit_body_before", JsonValue::make_bool(true));
@@ -530,7 +530,9 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
         std::lock_guard<std::mutex> lock(mu_);
         callback_generation = ++lifecycle_sequence_;
         ++cache_gen_;
+        ++catalog_epoch_;
         lifecycle_valid_ = false;
+        catalog_ready_ = false;
         active_snapshot_.reset();
         route_contexts_.clear();
         auto_auth_ids_.clear();
@@ -581,6 +583,39 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
     PluginConfig rules_config = parsed;
     secure_zero(rules_config.management_key.data(), rules_config.management_key.size());
     rules_config.management_key.clear();
+
+    if (boot_ && (boot_->is_non_file_mode || boot_->read_disk_config || !boot_->config_dir.empty())) {
+        uint64_t init_catalog_epoch = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (lifecycle_sequence_ != callback_generation) { response_envelope = build_register_result_json(); return 0; }
+            zero_config_mode_ = true;
+            rules_mode_ = true;
+            lifecycle_valid_ = true;
+            lifecycle_fingerprint_ = fingerprint;
+            registered_ = true;
+            req_config_ = new_req_cfg;
+            refresh_config_ = new_ref_cfg;
+            route_contexts_.clear();
+            active_snapshot_.reset();
+            catalog_ready_ = false;
+            init_catalog_epoch = ++catalog_epoch_;
+            ++cache_gen_;
+        }
+        init_zero_config_session(parsed, fingerprint, init_catalog_epoch);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!boot_->is_non_file_mode && !shutdown_requested_) {
+                bool is_ready = active_snapshot_ && active_snapshot_->ready;
+                next_refresh_at_ = now_seconds_nothrow() + (is_ready ? std::max(1, state_.refresh_interval_seconds) : 1);
+                ensure_refresh_thread_started_locked();
+            }
+        }
+        refresh_cv_.notify_one();
+        for (const auto& w : warnings) emit_log_nothrow(callback_id, "warn", w);
+        response_envelope = build_register_result_json();
+        return 0;
+    }
 
     std::shared_ptr<HttpCancelState> old_cancel;
     {
@@ -670,23 +705,326 @@ int PluginCore::handle_intercept_before(std::string_view request, std::string& r
     const auto* model = req.find("Model");
     const auto* requested = req.find("RequestedModel");
     const auto* source = req.find("SourceFormat");
-    if (id && id->is_string() && !id->as_string().empty() && model && model->is_string() && !model->as_string().empty() &&
-        requested && requested->is_string() && source && source->is_string()) {
+    if (id && id->is_string() && !id->as_string().empty()) {
+        std::string entry_path;
+        const auto* meta = req.find("Metadata");
+        if (meta && meta->is_object()) {
+            if (const auto* rp = meta->find("request_path"); rp && rp->is_string()) {
+                entry_path = rp->as_string();
+            }
+        }
+        const bool ws_hdr = has_ws_upgrade_headers(req.find("Headers"), meta);
         std::lock_guard<std::mutex> lk(mu_);
-        if (active_snapshot_ && active_snapshot_->ready) {
-            route_contexts_[id->as_string()] = RouteContext{model->as_string(), requested->as_string(), source->as_string(), cache_gen_};
+        if (route_contexts_.size() >= 4096) {
+            auto oldest = route_contexts_.begin();
+            for (auto it = route_contexts_.begin(); it != route_contexts_.end(); ++it) {
+                if (it->second.entry_seq < oldest->second.entry_seq) oldest = it;
+            }
+            route_contexts_.erase(oldest);
+        }
+        RouteContext ctx;
+        if (model && model->is_string()) ctx.routed_model = model->as_string();
+        if (requested && requested->is_string()) ctx.requested_model = requested->as_string();
+        if (source && source->is_string()) ctx.source_format = source->as_string();
+        ctx.generation = cache_gen_;
+        ctx.entry_seq = ++entry_seq_counter_;
+        ctx.directory_epoch = catalog_epoch_;
+        ctx.entry_trigger_turns = state_loaded_ ? state_.trigger_turns : req_config_.trigger_turns;
+        ctx.entry_keep_turns = state_loaded_ ? state_.keep_turns : req_config_.keep_turns;
+        ctx.auto_enroll_eligible_at_entry = state_.auto_enroll_enabled && !restart_required_ &&
+                                            !state_corrupt_ && !handover_corrupt_ &&
+                                            (!boot_ || !boot_->is_non_file_mode);
+        ctx.entry_path = std::move(entry_path);
+        ctx.has_ws_upgrade_header = ws_hdr;
+        route_contexts_[id->as_string()] = std::move(ctx);
+    }
+    response_envelope = make_ok_empty_envelope();
+    return 0;
+}
+
+int PluginCore::handle_intercept_stream_chunk(std::string_view request, std::string& response_envelope) {
+    JsonValue req;
+    if (json_parse(request, req) && req.is_object()) {
+        const auto* id = req.find("RequestID");
+        const auto* idx = req.find("ChunkIndex");
+        int64_t chunk_index = -1;
+        if (id && id->is_string() && idx && idx->as_int64(chunk_index) && chunk_index >= 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = route_contexts_.find(id->as_string());
+            if (it != route_contexts_.end()) {
+                it->second.has_emitted_stream_chunk = true;
+            }
         }
     }
     response_envelope = make_ok_empty_envelope();
     return 0;
 }
 
-int PluginCore::handle_request_complete(std::string_view request, std::string& response_envelope) {
+int PluginCore::handle_websocket_response_event(std::string_view request, std::string& response_envelope) {
     JsonValue req;
     if (json_parse(request, req) && req.is_object()) {
         if (const auto* id = req.find("RequestID"); id && id->is_string()) {
             std::lock_guard<std::mutex> lk(mu_);
-            route_contexts_.erase(id->as_string());
+            auto it = route_contexts_.find(id->as_string());
+            if (it != route_contexts_.end()) {
+                it->second.observed_websocket_event = true;
+            }
+        }
+    }
+    response_envelope = make_ok_empty_envelope();
+    return 0;
+}
+
+void PluginCore::sync_entry_seq_floor_locked(const PersistedState& st) {
+    uint64_t floor_seq = std::max(st.entry_seq_high_water, std::max(st.auto_reopen_seq, st.records_clear_seq));
+    for (const auto& kv : st.deleted_rule_seqs) {
+        if (kv.second > floor_seq) floor_seq = kv.second;
+    }
+    if (floor_seq > entry_seq_counter_) entry_seq_counter_ = floor_seq;
+}
+
+void PluginCore::rebuild_active_snapshot_locked() {
+    if (lifecycle_valid_ && !shutdown_requested_ && state_loaded_ &&
+        catalog_ready_ && !restart_required_ && !state_corrupt_ && !handover_corrupt_ &&
+        !disk_conflict_ && !needs_browser_fallback_ && (!boot_ || !boot_->is_non_file_mode)) {
+        active_snapshot_ = build_runtime_match_snapshot(state_, catalog_);
+        ++cache_gen_;
+    } else {
+        active_snapshot_.reset();
+    }
+}
+
+bool PluginCore::publish_handover_under_state_op(
+    const std::string& active_path_hash,
+    uint64_t ui_counter,
+    const std::unordered_map<std::string, HandoverPendingEntry>& pending_map,
+    std::string& out_err) {
+    if (!handover_) return true;
+    HandoverPayload hp;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        hp.lineage = state_lineage_;
+        hp.restart_required = restart_required_;
+    }
+    hp.ui_counter = ui_counter;
+    hp.active_path_hash = active_path_hash;
+    hp.pending_by_path = pending_map;
+    return handover_->publish(hp, out_err);
+}
+
+void PluginCore::apply_auto_enroll_or_record(const TerminalRequestEvidence& ev,
+                                             uint64_t entry_seq,
+                                             uint64_t ctx_directory_epoch,
+                                             int64_t completed_wall_ns,
+                                             bool eligible_at_entry) {
+    std::string status_label, reason;
+    AutoEnrollDecision decision = evaluate_terminal_auto_enroll(ev, status_label, reason);
+    if (decision == AutoEnrollDecision::Ignore) return;
+
+    std::lock_guard<std::mutex> cfg_lk(config_op_mu_);
+    std::lock_guard<std::mutex> op_lk(state_op_mu_);
+    PersistedState next;
+    std::string prov_name;
+    bool do_enroll = (decision == AutoEnrollDecision::AutoEnroll);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (completed_wall_ns > 0 && state_.records_clear_wall_ns > 0 &&
+            completed_wall_ns < state_.records_clear_wall_ns) {
+            return;
+        }
+        if (entry_seq <= state_.records_clear_seq && completed_wall_ns == 0) {
+            return;
+        }
+        next = state_;
+        if (do_enroll) {
+            if (!eligible_at_entry || !state_.auto_enroll_enabled || entry_seq <= state_.auto_reopen_seq ||
+                !catalog_ready_ || ctx_directory_epoch != catalog_epoch_ ||
+                restart_required_ || state_corrupt_ || handover_corrupt_ || disk_conflict_) {
+                do_enroll = false;
+                status_label = u8"只记不收（自动收录未开启或目录已变化/暂停）";
+                reason = "auto_enroll_disabled_or_paused";
+            }
+        }
+        auto pit = catalog_.by_key.find(ev.provider_key);
+        if (pit != catalog_.by_key.end()) prov_name = catalog_.providers[pit->second].provider_name;
+    }
+
+    if (do_enroll) {
+        auto del_it = next.deleted_rule_seqs.find(ev.provider_key);
+        if (del_it != next.deleted_rule_seqs.end() && entry_seq <= del_it->second) {
+            do_enroll = false;
+            status_label = u8"只记不收（早于最近一次删除规则）";
+            reason = "older_than_delete_seq";
+        }
+    }
+    if (do_enroll) {
+        for (const auto& rule : next.rules) {
+            if (rule.provider_key == ev.provider_key && (rule.manually_disabled || !rule.enabled)) {
+                do_enroll = false;
+                status_label = u8"只记不收（已人工停用）";
+                reason = "manually_disabled";
+                break;
+            }
+        }
+    }
+
+    if (do_enroll) {
+        auto it = std::find_if(next.rules.begin(), next.rules.end(),
+                               [&](const FoldRule& r) { return !r.pending_provider && r.provider_key == ev.provider_key; });
+        if (it != next.rules.end()) {
+            if (std::find(it->models.begin(), it->models.end(), ev.resolved_model) == it->models.end()) {
+                it->models.push_back(ev.resolved_model);
+                it->auto_enrolled = true;
+                it->enabled = true;
+            }
+        } else {
+            FoldRule r;
+            r.id = new_rule_id();
+            r.provider_key = ev.provider_key;
+            r.provider_type = ev.provider_type;
+            r.provider_name = prov_name;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto pit = catalog_.by_key.find(ev.provider_key);
+                if (pit != catalog_.by_key.end()) r.base_url = catalog_.providers[pit->second].base_url;
+            }
+            r.models.push_back(ev.resolved_model);
+            r.enabled = true;
+            r.auto_enrolled = true;
+            next.rules.push_back(std::move(r));
+        }
+    }
+
+    TriggerRecord rec;
+    rec.id = new_rule_id();
+    rec.provider_key = ev.provider_key;
+    rec.provider_name = prov_name;
+    rec.auth_id = ev.auth_id;
+    rec.model = ev.resolved_model.empty() ? ev.entry_path : ev.resolved_model;
+    rec.entry_path = ev.entry_path;
+    rec.kind = do_enroll ? "auto_enrolled" : (decision == AutoEnrollDecision::RecordSuspected ? "suspected" : "recorded_only");
+    rec.status_label = status_label;
+    rec.detail = ev.error_message;
+    rec.created_at_ms = completed_wall_ns > 0 ? (completed_wall_ns / 1000000LL) : (now_seconds_nothrow() * 1000LL);
+    rec.entry_seq = entry_seq;
+    rec.stable_key = ev.provider_key + "|" + rec.model + "|" + ev.entry_path + "|" + rec.kind;
+    append_trigger_record(next.records, std::move(rec));
+    next.entry_seq_high_water = std::max(next.entry_seq_high_water, entry_seq);
+
+    const std::string p_hash = state_file_path_.empty() ? std::string() : state_path_hash(state_file_path_);
+    const uint64_t next_ui = ui_revision_counter_ + 1;
+    bool try_disk = !state_file_path_.empty() && !write_failed_ && !disk_conflict_ && !handover_unconfirmed_;
+    if (try_disk) {
+        // Re-verify epoch right before disk write when enrolling
+        if (do_enroll) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!catalog_ready_ || ctx_directory_epoch != catalog_epoch_ || !lifecycle_valid_) return;
+        }
+        uint64_t obs = expected_disk_version_;
+        std::string werr;
+        auto wr = save_state_cas(state_file_path_, expected_disk_version_, next, obs, werr);
+        if (wr == StateWriteOutcome::Ok) {
+            const bool had_pending = !p_hash.empty() && handover_pending_by_path_.count(p_hash) != 0;
+            auto next_map = handover_pending_by_path_;
+            if (had_pending) next_map.erase(p_hash);
+            std::string herr;
+            bool handover_ok = publish_handover_under_state_op(p_hash, next_ui, next_map, herr);
+            if (handover_ok) handover_pending_by_path_ = std::move(next_map);
+            std::lock_guard<std::mutex> lk(mu_);
+            expected_disk_version_ = obs;
+            if (!handover_ok && had_pending) {
+                handover_unconfirmed_ = true;
+                save_warning_ = u8"已落盘但换库交接映射未更新，请确认保存";
+            }
+            state_ = std::move(next);
+            ui_revision_counter_ = next_ui;
+            if (do_enroll) rebuild_active_snapshot_locked();
+            return;
+        }
+        if (wr == StateWriteOutcome::DiskVersionConflict) {
+            std::lock_guard<std::mutex> lk(mu_);
+            disk_conflict_ = true;
+            observed_disk_version_ = obs;
+            has_observed_disk_version_ = true;
+            save_warning_ = u8"状态文件已被其他修改更新，请确认采用磁盘最新状态";
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            write_failed_ = true;
+            save_warning_ = u8"未落盘，重启丢失";
+        }
+    }
+    // Stage handover BEFORE publishing in-memory state when dirty/unpersisted
+    if (handover_ && !p_hash.empty()) {
+        HandoverPendingEntry pe;
+        pe.expected_disk_version = expected_disk_version_;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pe.disk_conflict = disk_conflict_;
+            pe.has_observed_disk_version = has_observed_disk_version_;
+            pe.observed_disk_version = observed_disk_version_;
+            pe.save_warning = save_warning_;
+        }
+        pe.state = next;
+        auto next_map = handover_pending_by_path_;
+        next_map[p_hash] = std::move(pe);
+        std::string herr;
+        if (!publish_handover_under_state_op(p_hash, next_ui, next_map, herr)) {
+            return;
+        }
+        handover_pending_by_path_ = std::move(next_map);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = std::move(next);
+    ui_revision_counter_ = next_ui;
+    if (do_enroll) rebuild_active_snapshot_locked();
+}
+
+int PluginCore::handle_request_complete(std::string_view request, std::string& response_envelope) {
+    JsonValue req;
+    if (json_parse(request, req) && req.is_object()) {
+        std::string request_id;
+        if (const auto* id = req.find("RequestID"); id && id->is_string()) request_id = id->as_string();
+        RouteContext ctx;
+        bool had_ctx = false;
+        uint64_t cur_epoch = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_epoch = catalog_epoch_;
+            auto it = route_contexts_.find(request_id);
+            if (it != route_contexts_.end()) {
+                ctx = std::move(it->second);
+                route_contexts_.erase(it);
+                had_ctx = true;
+            }
+        }
+        if (had_ctx) {
+            TerminalRequestEvidence ev;
+            ev.entry_path = ctx.entry_path;
+            ev.source_format = ctx.source_format;
+            if (const auto* o = req.find("Outcome"); o && o->is_string()) ev.outcome = o->as_string();
+            int64_t sc = 0;
+            if (const auto* s = req.find("StatusCode"); s && s->as_int64(sc)) ev.status_code = static_cast<int>(sc);
+            if (const auto* em = req.find("Error"); em && em->is_string()) ev.error_message = em->as_string();
+            else if (const auto* em2 = req.find("ErrorMessage"); em2 && em2->is_string()) ev.error_message = em2->as_string();
+            ev.after_auth_count = ctx.after_auth_count;
+            ev.multi_auth_or_model_retry = ctx.multi_auth_or_model_retry;
+            ev.has_ws_upgrade_header = ctx.has_ws_upgrade_header;
+            ev.observed_websocket_event = ctx.observed_websocket_event;
+            ev.has_emitted_stream_chunk = ctx.has_emitted_stream_chunk;
+            ev.provider_type = ctx.provider_type;
+            ev.auth_id = ctx.auth_id;
+            ev.provider_key = ctx.provider_key;
+            ev.resolved_model = ctx.resolved_model;
+            ev.directory_epoch_matches = (ctx.directory_epoch == cur_epoch);
+            ev.observed_turns = ctx.observed_turns;
+            ev.entry_trigger_turns = ctx.entry_trigger_turns;
+            int64_t completed_wall_ns = 0;
+            if (const auto* ca = req.find("CompletedAt"); ca && ca->is_string()) {
+                parse_rfc3339_utc_ns(ca->as_string(), completed_wall_ns);
+            }
+            apply_auto_enroll_or_record(ev, ctx.entry_seq, ctx.directory_epoch, completed_wall_ns, ctx.auto_enroll_eligible_at_entry);
         }
     }
     response_envelope = make_ok_empty_envelope();
@@ -742,6 +1080,40 @@ int PluginCore::handle_intercept_after(std::string_view request,
             response_envelope = make_ok_empty_envelope();
             return 0;
         }
+        // Record after-auth telemetry on RouteContext for auto-enroll attribution
+        if (!request_id.empty()) {
+            auto rit = route_contexts_.find(request_id);
+            if (rit != route_contexts_.end()) {
+                auto& rc = rit->second;
+                rc.after_auth_count++;
+                std::string cur_model = (model_value && model_value->is_string()) ? model_value->as_string() : std::string();
+                if (rc.after_auth_count > 1) {
+                    if (rc.auth_id != auth_id || rc.actual_model != cur_model) {
+                        rc.multi_auth_or_model_retry = true;
+                    }
+                } else {
+                    rc.auth_id = auth_id;
+                    rc.actual_model = cur_model;
+                    auto oit = catalog_.by_auth_id.find(auth_id);
+                    if (oit != catalog_.by_auth_id.end() && oit->second.size() == 1) {
+                        const auto& prov = catalog_.providers[oit->second[0]];
+                        if (!prov.ambiguous) {
+                            rc.provider_key = prov.provider_key;
+                            rc.provider_type = prov.provider_type;
+                            for (const auto& cred : prov.credentials) {
+                                if (cred.auth_id == auth_id) {
+                                    std::string resolved;
+                                    if (resolve_selected_model(cred, rc.routed_model, cur_model, resolved)) {
+                                        rc.resolved_model = std::move(resolved);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         rules_mode = rules_mode_;
         matched_generation = cache_gen_;
         cfg = req_config_;
@@ -756,6 +1128,8 @@ int PluginCore::handle_intercept_after(std::string_view request,
             }
             routed_model = route->second.routed_model;
             cfg = snapshot->request;
+            cfg.trigger_turns = route->second.entry_trigger_turns;
+            cfg.keep_turns = route->second.entry_keep_turns;
         } else {
             matched = !auth_id.empty() && (auto_auth_ids_.count(auth_id) != 0 ||
                 std::find(cfg.target_auth_ids.begin(), cfg.target_auth_ids.end(), auth_id) != cfg.target_auth_ids.end());
@@ -770,6 +1144,23 @@ int PluginCore::handle_intercept_after(std::string_view request,
         }
     }
     if (!matched) {
+        if (!request_id.empty()) {
+            const JsonValue* body_v = req_json.find("Body");
+            if (body_v && body_v->is_string() && !body_v->as_string().empty()) {
+                std::string raw_probe;
+                if (base64_decode(body_v->as_string(), raw_probe)) {
+                    PluginConfig probe_cfg;
+                    probe_cfg.trigger_turns = (std::numeric_limits<int>::max)();
+                    probe_cfg.keep_turns = 1;
+                    FoldResult probe_res = fold_request_body(source_format, raw_probe, probe_cfg);
+                    if (probe_res.status != FoldStatus::ParseError) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        auto rit = route_contexts_.find(request_id);
+                        if (rit != route_contexts_.end()) rit->second.observed_turns = probe_res.total_turns;
+                    }
+                }
+            }
+        }
         response_envelope = make_ok_empty_envelope();
         return 0;
     }
@@ -819,6 +1210,16 @@ int PluginCore::handle_intercept_after(std::string_view request,
 }
 
 JsonValue PluginCore::panel_state() const {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (zero_config_mode_) {
+            // Released before calling zero_config_panel_state
+        } else {
+            goto legacy_panel;
+        }
+    }
+    return zero_config_panel_state();
+legacy_panel:
     const auto connection = config_client_->connection_status();
     const auto saved = config_client_->save_state();
     std::lock_guard<std::mutex> lock(mu_);
@@ -888,6 +1289,14 @@ int PluginCore::handle_management(std::string_view request, std::string& respons
     const std::string prefix = "/v0/management/plugins/xingchi-turn-fold";
     if (path.compare(0, prefix.size(), prefix) != 0) return error(404, u8"接口不存在");
     path.erase(0, prefix.size());
+    bool is_zero_cfg = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        is_zero_cfg = zero_config_mode_;
+    }
+    if (is_zero_cfg) {
+        return handle_zero_config_management(method, path, req, response_envelope);
+    }
     if (method == "GET" && path == "/state") return response(200, panel_state());
     if (method == "POST" && path == "/refresh") {
         if (!config_client_->enabled()) return error(503, u8"管理连接未配置或实例校验已锁定，请在 CPA 插件配置页修正");
@@ -1050,6 +1459,12 @@ int PluginCore::handle_call(std::string_view method,
     if (method == "request.intercept_before") {
         return handle_intercept_before(request, response_envelope);
     }
+    if (method == "response.intercept_stream_chunk") {
+        return handle_intercept_stream_chunk(request, response_envelope);
+    }
+    if (method == "websocket.response_event") {
+        return handle_websocket_response_event(request, response_envelope);
+    }
     if (method == "request.complete") {
         return handle_request_complete(request, response_envelope);
     }
@@ -1058,6 +1473,785 @@ int PluginCore::handle_call(std::string_view method,
     }
     response_envelope = make_error_envelope("not_implemented", "unsupported plugin method");
     return 1;
+}
+
+std::string PluginCore::current_ui_revision_locked() const {
+    return state_lineage_ + ":" + std::to_string(ui_revision_counter_);
+}
+
+void PluginCore::init_zero_config_session(const PluginConfig& parsed,
+                                          std::string_view lifecycle_fp,
+                                          uint64_t expected_catalog_epoch) {
+    std::lock_guard<std::mutex> op_lk(config_op_mu_);
+    std::lock_guard<std::mutex> st_lk(state_op_mu_);
+
+    if (boot_ && boot_->is_non_file_mode) {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_snapshot_.reset();
+        directory_message_ = u8"当前 CPA 运行在非文件配置模式（" + boot_->non_file_mode_reason + u8"），破除百限不支持该模式，已暂停折叠";
+        return;
+    }
+
+    // 1. Resolve state.json path (data-dir priority, relative to config_dir, never .shadow/temp)
+    std::string resolved_state_path, path_err;
+    const bool path_ok = resolve_state_file_path(parsed.data_dir, boot_ ? boot_->config_dir : std::string(),
+                                                 resolved_state_path, path_err);
+    const std::string cur_path_hash = path_ok ? state_path_hash(resolved_state_path) : std::string();
+    const std::string prev_path_hash = state_file_path_.empty() ? std::string() : state_path_hash(state_file_path_);
+
+    // Finding #8: If switching data-dir while holding dirty state for old path, stash old path independently first!
+    if (state_loaded_ && prev_path_hash != cur_path_hash) {
+        if ((write_failed_ || disk_conflict_ || handover_unconfirmed_) && !prev_path_hash.empty()) {
+            HandoverPendingEntry pe;
+            pe.expected_disk_version = expected_disk_version_;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pe.disk_conflict = disk_conflict_;
+                pe.has_observed_disk_version = has_observed_disk_version_;
+                pe.observed_disk_version = observed_disk_version_;
+                pe.save_warning = save_warning_;
+                pe.state = state_;
+            }
+            handover_pending_by_path_[prev_path_hash] = std::move(pe);
+            std::string herr;
+            publish_handover_under_state_op(cur_path_hash, ui_revision_counter_, handover_pending_by_path_, herr);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        state_loaded_ = false;
+        write_failed_ = false;
+        handover_unconfirmed_ = false;
+        disk_conflict_ = false;
+        has_observed_disk_version_ = false;
+        save_warning_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        state_file_path_ = path_ok ? resolved_state_path : std::string();
+    }
+
+    // 2. Check handover BEFORE touching disk or migrating (and never silently overwrite dirty in-memory state on same path)
+    bool restored_from_handover = false;
+    if (!state_loaded_) {
+        if (handover_ && handover_pending_by_path_.empty()) {
+            HandoverPayload hp;
+            bool found = false;
+            std::string herr;
+            if (!handover_->open_and_takeover(hp, found, herr)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                handover_corrupt_ = true;
+                catalog_ready_ = false;
+                active_snapshot_.reset();
+                directory_message_ = u8"同进程换库交接状态异常，已暂停折叠且不回读旧盘";
+                return;
+            }
+            if (found) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_lineage_ = hp.lineage;
+                    ui_revision_counter_ = std::max(ui_revision_counter_, hp.ui_counter);
+                    if (hp.restart_required) {
+                        restart_required_ = true;
+                        if (boot_ && boot_->save_process_marker) boot_->save_process_marker("restart");
+                    }
+                }
+                handover_pending_by_path_ = std::move(hp.pending_by_path);
+            }
+        }
+        if (!cur_path_hash.empty()) {
+            auto pit = handover_pending_by_path_.find(cur_path_hash);
+            if (pit != handover_pending_by_path_.end()) {
+                // Verify disk has not already advanced past the pending handover's CAS baseline
+                PersistedState disk_probe;
+                std::string probe_err;
+                bool disk_ahead = false;
+                uint64_t disk_ahead_ver = 0;
+                if (path_ok && load_state_file(resolved_state_path, disk_probe, probe_err) == StateLoadOutcome::Ok &&
+                    disk_probe.disk_version > pit->second.expected_disk_version) {
+                    disk_ahead = true;
+                    disk_ahead_ver = disk_probe.disk_version;
+                }
+                std::lock_guard<std::mutex> lk(mu_);
+                state_ = pit->second.state;
+                expected_disk_version_ = pit->second.expected_disk_version;
+                disk_conflict_ = disk_ahead || pit->second.disk_conflict;
+                has_observed_disk_version_ = disk_ahead || pit->second.has_observed_disk_version;
+                observed_disk_version_ = disk_ahead ? disk_ahead_ver : pit->second.observed_disk_version;
+                save_warning_ = disk_ahead
+                                    ? u8"检测到磁盘已有更新版本（旧交接状态已过期），请刷新采用磁盘最新状态"
+                                    : (pit->second.save_warning.empty()
+                                           ? u8"已接管未落盘状态（重启将丢失），请点击保存恢复落盘"
+                                           : pit->second.save_warning);
+                write_failed_ = !disk_ahead;
+                handover_unconfirmed_ = true;
+                state_loaded_ = true;
+                restored_from_handover = true;
+                sync_entry_seq_floor_locked(state_);
+            }
+        }
+    }
+
+    // 3. Probe disk config.yaml once to see if catalog is immediately readable & matches lifecycle_fp
+    std::string disk_yaml, disk_sha, disk_err;
+    ScopedStringZero disk_yaml_guard(disk_yaml);
+    bool disk_read_ok = false;
+    bool fp_matches = false;
+    ProviderCatalog startup_catalog;
+    bool startup_catalog_ok = false;
+    if (boot_ && boot_->read_disk_config && boot_->config_error.empty()) {
+        disk_read_ok = boot_->read_disk_config(disk_yaml, disk_sha, disk_err);
+        if (disk_read_ok) {
+            JsonValue doc;
+            ScopedJsonZero doc_guard(doc);
+            if (parse_yaml_to_json(disk_yaml, doc) && doc.is_object()) {
+                const auto* plugins = doc.find("plugins");
+                const auto* cfgs = plugins ? plugins->find("configs") : nullptr;
+                const auto* node = cfgs ? cfgs->find("xingchi-turn-fold") : nullptr;
+                std::string disk_fp = (node && node->is_object()) ? plugin_node_fingerprint(*node) : std::string();
+                fp_matches = (disk_fp == lifecycle_fp) || (lifecycle_fp.empty() && disk_fp.empty());
+                if (fp_matches && extract_provider_catalog(disk_yaml, startup_catalog)) {
+                    startup_catalog_ok = true;
+                }
+            } else {
+                disk_err = "invalid_yaml";
+                disk_read_ok = false;
+            }
+        }
+    }
+
+    // 4. Load or import state.json if not already holding dirty in-memory state
+    if (!restored_from_handover && !(state_loaded_ && (write_failed_ || disk_conflict_ || handover_unconfirmed_))) {
+        if (!path_ok) {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_snapshot_.reset();
+            directory_message_ = u8"未找到可用状态目录（禁止写入 .shadow 或系统临时目录），已暂停折叠";
+            return;
+        }
+        PersistedState disk_st;
+        std::string load_err;
+        auto lo = load_state_file(state_file_path_, disk_st, load_err);
+        if (lo == StateLoadOutcome::Ok) {
+            uint64_t disk_ver = disk_st.disk_version;
+            if (startup_catalog_ok && backfill_pending_legacy_state(disk_st, startup_catalog)) {
+                uint64_t obs = disk_ver;
+                std::string werr;
+                if (save_state_cas(state_file_path_, disk_ver, disk_st, obs, werr) == StateWriteOutcome::Ok) {
+                    disk_ver = obs;
+                }
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            state_ = std::move(disk_st);
+            expected_disk_version_ = disk_ver;
+            state_loaded_ = true;
+            state_corrupt_ = false;
+            sync_entry_seq_floor_locked(state_);
+        } else if (lo == StateLoadOutcome::NotFound) {
+            PersistedState migrated = migrate_legacy_config_to_state(parsed, startup_catalog_ok ? &startup_catalog : nullptr);
+            uint64_t obs = 0;
+            std::string werr;
+            auto wr = save_state_cas(state_file_path_, 0, migrated, obs, werr);
+            if (wr == StateWriteOutcome::Ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                state_ = std::move(migrated);
+                expected_disk_version_ = obs;
+                state_loaded_ = true;
+                state_corrupt_ = false;
+                write_failed_ = false;
+                save_warning_.clear();
+                sync_entry_seq_floor_locked(state_);
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    state_ = std::move(migrated);
+                    expected_disk_version_ = 0;
+                    state_loaded_ = true;
+                    state_corrupt_ = false;
+                    write_failed_ = true;
+                    save_warning_ = u8"未落盘，重启丢失";
+                    sync_entry_seq_floor_locked(state_);
+                }
+                if (handover_ && !cur_path_hash.empty()) {
+                    HandoverPendingEntry pe;
+                    pe.expected_disk_version = 0;
+                    pe.save_warning = u8"未落盘，重启丢失";
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        pe.state = state_;
+                    }
+                    handover_pending_by_path_[cur_path_hash] = std::move(pe);
+                    std::string herr;
+                    publish_handover_under_state_op(cur_path_hash, ui_revision_counter_, handover_pending_by_path_, herr);
+                }
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_corrupt_ = true;
+            catalog_ready_ = false;
+            active_snapshot_.reset();
+            directory_message_ = u8"状态文件读取失败或版本不受支持，已暂停折叠且禁止重新导入";
+            return;
+        }
+    }
+
+    // 5. Publish catalog & snapshot if disk config matches host & runtime models
+    if (disk_read_ok && !fp_matches) {
+        std::lock_guard<std::mutex> lk(mu_);
+        needs_browser_fallback_ = true;
+        catalog_ready_ = false;
+        active_snapshot_.reset();
+        directory_message_ = u8"本地配置文件已变更，等待面板同步当前配置";
+        return;
+    }
+    if (startup_catalog_ok) {
+        std::string err_unused;
+        apply_catalog_yaml(disk_yaml, disk_sha, true, err_unused, expected_catalog_epoch);
+    } else {
+        std::lock_guard<std::mutex> lk(mu_);
+        catalog_ready_ = false;
+        active_snapshot_.reset();
+        needs_browser_fallback_ = (!boot_ || !boot_->is_non_file_mode);
+        directory_message_ = disk_err.empty() ? u8"未读取到有效配置文件，已暂停折叠" : disk_err;
+    }
+}
+
+bool PluginCore::apply_catalog_yaml(std::string_view raw_yaml,
+                                    std::string_view sha256,
+                                    bool require_fingerprint_match,
+                                    std::string& out_err,
+                                    uint64_t expected_catalog_epoch) {
+    out_err.clear();
+    JsonValue doc;
+    ScopedJsonZero doc_guard(doc);
+    if (!parse_yaml_to_json(raw_yaml, doc) || !doc.is_object()) {
+        out_err = "invalid_yaml";
+        return false;
+    }
+    if (require_fingerprint_match) {
+        const auto* plugins = doc.find("plugins");
+        const auto* cfgs = plugins ? plugins->find("configs") : nullptr;
+        const auto* node = cfgs ? cfgs->find("xingchi-turn-fold") : nullptr;
+        std::string fp = (node && node->is_object()) ? plugin_node_fingerprint(*node) : std::string();
+        std::string expected_fp;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            expected_fp = lifecycle_fingerprint_;
+        }
+        if (fp != expected_fp && !(fp.empty() && expected_fp.empty())) {
+            out_err = "plugin_fingerprint_mismatch";
+            return false;
+        }
+    }
+    ProviderCatalog next_catalog;
+    if (!extract_provider_catalog(raw_yaml, next_catalog)) {
+        out_err = "catalog_extract_failed";
+        return false;
+    }
+
+    // Query host.auth.models to verify runtime catalog
+    std::string rt_resp_str;
+    JsonValue rt_resp;
+    bool rt_ok = host_call_ && host_call_("host.auth.models", "{}", rt_resp_str) &&
+                 json_parse(rt_resp_str, rt_resp) && rt_resp.is_object();
+    if (!rt_ok) {
+        std::lock_guard<std::mutex> lk(mu_);
+        active_snapshot_.reset();
+        directory_message_ = u8"无法核对宿主运行模型列表，已暂停折叠";
+        out_err = "host_auth_models_failed";
+        return false;
+    }
+
+    ProviderCatalog prev_catalog;
+    bool had_prev = false;
+    bool already_restart = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        had_prev = !verified_catalog_sha256_.empty();
+        prev_catalog = catalog_;
+        already_restart = restart_required_;
+    }
+
+    CatalogRefreshVerdict verdict = had_prev
+        ? evaluate_catalog_hot_refresh(prev_catalog, next_catalog, rt_resp)
+        : (runtime_catalog_matches(next_catalog, rt_resp) ? CatalogRefreshVerdict::AutoRecover : CatalogRefreshVerdict::PendingVerify);
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (catalog_epoch_ != expected_catalog_epoch) {
+        out_err = "catalog_epoch_changed";
+        return false;
+    }
+    catalog_ = std::move(next_catalog);
+    ++catalog_epoch_;
+    needs_browser_fallback_ = false;
+    if (already_restart || verdict == CatalogRefreshVerdict::RequireRestart) {
+        restart_required_ = true;
+        catalog_ready_ = false;
+        if (boot_ && boot_->save_process_marker) boot_->save_process_marker("restart");
+        active_snapshot_.reset();
+        directory_message_ = u8"检测到无法证实的热变更或删除未确认，请受控重启 CPA 后恢复";
+        return true;
+    }
+    if (verdict == CatalogRefreshVerdict::PendingVerify) {
+        catalog_ready_ = false;
+        active_snapshot_.reset();
+        directory_message_ = u8"等待宿主完成凭据与模型加载";
+        return true;
+    }
+    verified_catalog_sha256_ = std::string(sha256);
+    catalog_ready_ = true;
+    directory_message_.clear();
+    rebuild_active_snapshot_locked();
+    return true;
+}
+
+void PluginCore::run_local_catalog_refresh() {
+    std::lock_guard<std::mutex> op_lk(config_op_mu_);
+    if (!boot_ || boot_->is_non_file_mode || !boot_->read_disk_config) return;
+    uint64_t expected_ep = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        catalog_ready_ = false;
+        active_snapshot_.reset();
+        expected_ep = ++catalog_epoch_;
+        ++cache_gen_;
+    }
+    std::string yaml_text, sha, err;
+    ScopedStringZero yaml_guard(yaml_text);
+    if (!boot_->read_disk_config(yaml_text, sha, err)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        needs_browser_fallback_ = true;
+        directory_message_ = u8"读取本地配置失败，等待面板同步";
+        return;
+    }
+    std::string apply_err;
+    if (!apply_catalog_yaml(yaml_text, sha, true, apply_err, expected_ep)) {
+        if (apply_err == "catalog_epoch_changed") return;
+        std::lock_guard<std::mutex> lk(mu_);
+        needs_browser_fallback_ = true;
+        directory_message_ = u8"本地配置与宿主当前节点不一致，等待面板同步";
+    }
+}
+
+JsonValue PluginCore::zero_config_panel_state() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string status = "ready";
+    if (shutdown_requested_) status = "stopped";
+    else if (boot_ && boot_->is_non_file_mode) status = "non_file_mode";
+    else if (handover_corrupt_) status = "handover_corrupt";
+    else if (state_corrupt_) status = "state_corrupt";
+    else if (restart_required_) status = "restart_required";
+    else if (needs_browser_fallback_) status = "pending_browser_sync";
+    else if (handover_unconfirmed_) status = "handover_unconfirmed";
+    else if (!active_snapshot_ || !active_snapshot_->ready) {
+        if (boot_ && boot_->config_error == "missing_config_file") status = "config_missing";
+        else if (boot_ && boot_->config_error == "invalid_yaml") status = "config_invalid";
+        else status = "refreshing";
+    }
+
+    PluginConfig view_cfg;
+    view_cfg.valid = true;
+    view_cfg.rules_migrated = true;
+    view_cfg.trigger_turns = state_.trigger_turns;
+    view_cfg.keep_turns = state_.keep_turns;
+    view_cfg.refresh_interval_seconds = state_.refresh_interval_seconds;
+    view_cfg.rules = state_.rules;
+
+    SaveResult sr;
+    sr.outcome = write_failed_ ? SaveOutcome::NotWritten : SaveOutcome::Applied;
+    sr.message = save_warning_;
+    std::string ui_rev = current_ui_revision_locked();
+    JsonValue out = management_state(view_cfg, catalog_, ui_rev, status, sr);
+    out.set("ui_revision", JsonValue::make_string(ui_rev));
+    out.set("expected_disk_version", JsonValue::make_string(std::to_string(expected_disk_version_)));
+    out.set("catalog_epoch", JsonValue::make_uint(catalog_epoch_));
+    out.set("directory_status", JsonValue::make_string(status));
+    out.set("directory_message", JsonValue::make_string(directory_message_));
+    out.set("needs_browser_catalog_fallback", JsonValue::make_bool(needs_browser_fallback_));
+    out.set("state_file_path", JsonValue::make_string(state_file_path_));
+    out.set("write_failed", JsonValue::make_bool(write_failed_));
+    out.set("handover_unconfirmed", JsonValue::make_bool(handover_unconfirmed_));
+    out.set("disk_conflict", JsonValue::make_bool(disk_conflict_));
+    if (has_observed_disk_version_) {
+        out.set("observed_disk_version", JsonValue::make_string(std::to_string(observed_disk_version_)));
+    } else {
+        out.set("observed_disk_version", JsonValue::make_null());
+    }
+    out.set("save_warning", JsonValue::make_string(save_warning_));
+    out.set("auto_enroll_enabled", JsonValue::make_bool(state_.auto_enroll_enabled));
+
+    JsonValue params = JsonValue::make_object();
+    params.set("trigger_turns", JsonValue::make_int(state_.trigger_turns));
+    params.set("keep_turns", JsonValue::make_int(state_.keep_turns));
+    params.set("refresh_interval_seconds", JsonValue::make_int(state_.refresh_interval_seconds));
+    out.set("params", std::move(params));
+
+    // Augment rules with auto_enrolled & manually_disabled flags
+    if (auto* rules_arr = out.find("rules"); rules_arr && rules_arr->is_array()) {
+        for (size_t i = 0; i < rules_arr->as_array().size() && i < state_.rules.size(); ++i) {
+            rules_arr->as_array()[i].set("auto_enrolled", JsonValue::make_bool(state_.rules[i].auto_enrolled));
+            rules_arr->as_array()[i].set("manually_disabled", JsonValue::make_bool(state_.rules[i].manually_disabled));
+        }
+    }
+
+    JsonValue recs = JsonValue::make_array();
+    for (const auto& rec : state_.records) {
+        JsonValue r = JsonValue::make_object();
+        r.set("id", JsonValue::make_string(rec.id));
+        r.set("provider_key", JsonValue::make_string(public_provider_key(rec.provider_key)));
+        r.set("provider_name", JsonValue::make_string(rec.provider_name));
+        r.set("model", JsonValue::make_string(rec.model));
+        r.set("entry_path", JsonValue::make_string(rec.entry_path));
+        r.set("kind", JsonValue::make_string(rec.kind));
+        r.set("status_label", JsonValue::make_string(rec.status_label));
+        r.set("detail", JsonValue::make_string(rec.detail));
+        r.set("created_at_ms", JsonValue::make_int(rec.created_at_ms));
+        r.set("count", JsonValue::make_uint(rec.count));
+        recs.as_array().push_back(std::move(r));
+    }
+    out.set("records", std::move(recs));
+    return out;
+}
+
+int PluginCore::handle_zero_config_management(const std::string& method,
+                                              const std::string& path,
+                                              const JsonValue& req,
+                                              std::string& response_envelope) {
+    const auto response = [&](int code, const JsonValue& body) {
+        JsonValue headers = JsonValue::make_object();
+        JsonValue type = JsonValue::make_array();
+        type.as_array().push_back(JsonValue::make_string("application/json; charset=utf-8"));
+        headers.set("Content-Type", std::move(type));
+        JsonValue cache = JsonValue::make_array();
+        cache.as_array().push_back(JsonValue::make_string("no-store"));
+        headers.set("Cache-Control", std::move(cache));
+        JsonValue result = JsonValue::make_object();
+        result.set("StatusCode", JsonValue::make_int(code));
+        result.set("Headers", std::move(headers));
+        result.set("Body", JsonValue::make_string(base64_encode(json_stringify(body))));
+        response_envelope = make_ok_envelope(result);
+        return 0;
+    };
+    const auto error_resp = [&](int code, const char* message) {
+        JsonValue body = zero_config_panel_state();
+        body.set("error", JsonValue::make_string(message));
+        return response(code, body);
+    };
+
+    if (method == "GET" && path == "/state") return response(200, zero_config_panel_state());
+
+    if (method == "POST" && path == "/refresh") {
+        run_local_catalog_refresh();
+        return response(200, zero_config_panel_state());
+    }
+
+    auto parse_body = [&](JsonValue& out_json) -> bool {
+        const auto* encoded = req.find("Body");
+        std::string raw;
+        ScopedStringZero raw_guard(raw);
+        return encoded && encoded->is_string() && base64_decode(encoded->as_string(), raw) &&
+               json_parse(raw, out_json) && out_json.is_object();
+    };
+
+    if (method == "POST" && path == "/catalog-sync") {
+        JsonValue input;
+        ScopedJsonZero input_guard(input);
+        if (!parse_body(input)) return error_resp(400, u8"无效的 JSON 请求体");
+        int64_t supplied_epoch = 0;
+        const auto* ep = input.find("catalog_epoch");
+        const auto* yaml_v = input.find("config_yaml");
+        if (!ep || !ep->as_int64(supplied_epoch) || !yaml_v || !yaml_v->is_string()) {
+            return error_resp(400, u8"缺少目录代次或配置内容");
+        }
+        std::lock_guard<std::mutex> op_lk(config_op_mu_);
+        uint64_t cur_epoch = 0;
+        bool non_file = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_epoch = catalog_epoch_;
+            non_file = boot_ && boot_->is_non_file_mode;
+        }
+        if (non_file || static_cast<uint64_t>(supplied_epoch) != cur_epoch) {
+            return error_resp(409, u8"目录代次已变更或当前模式不支持");
+        }
+        std::string err;
+        std::string sha = sha256_hex(yaml_v->as_string());
+        if (!apply_catalog_yaml(yaml_v->as_string(), sha, true, err, cur_epoch)) {
+            int code = (err == "invalid_yaml") ? 400 : 409;
+            return error_resp(code, u8"配置校验未通过或目录代次已变化，已拒绝采用");
+        }
+        return response(200, zero_config_panel_state());
+    }
+
+    // All state-mutating routes serialize on state_op_mu_ and verify ui_revision
+    JsonValue input;
+    ScopedJsonZero input_guard(input);
+    if (!parse_body(input)) return error_resp(400, u8"无效的 JSON 请求体");
+    const auto* rev_v = input.find("ui_revision");
+    if (!rev_v) rev_v = input.find("revision");
+    if (!rev_v || !rev_v->is_string() || rev_v->as_string().empty()) {
+        return error_resp(400, u8"缺少状态版本号，请刷新");
+    }
+
+    std::lock_guard<std::mutex> st_lk(state_op_mu_);
+    std::string cur_rev;
+    ProviderCatalog catalog_copy;
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cur_rev = current_ui_revision_locked();
+        catalog_copy = catalog_;
+        ready = active_snapshot_ && active_snapshot_->ready && !restart_required_;
+    }
+    if (rev_v->as_string() != cur_rev) {
+        return error_resp(409, "stale_ui_revision");
+    }
+
+    // Helper to stage handover & persist state (all mutations to state_ happen under mu_)
+    auto commit_next = [&](PersistedState next_st, bool force_save_memory) -> int {
+        const std::string p_hash = state_file_path_.empty() ? std::string() : state_path_hash(state_file_path_);
+        const uint64_t next_ui = ui_revision_counter_ + 1;
+        bool try_disk = !state_file_path_.empty() && (!handover_unconfirmed_ || force_save_memory);
+        if (try_disk && !disk_conflict_) {
+            uint64_t obs = expected_disk_version_;
+            std::string werr;
+            auto wr = save_state_cas(state_file_path_, expected_disk_version_, next_st, obs, werr);
+            if (wr == StateWriteOutcome::Ok) {
+                const bool had_pending = !p_hash.empty() && handover_pending_by_path_.count(p_hash) != 0;
+                auto next_map = handover_pending_by_path_;
+                if (had_pending) next_map.erase(p_hash);
+                std::string herr;
+                bool handover_ok = publish_handover_under_state_op(p_hash, next_ui, next_map, herr);
+                if (handover_ok) handover_pending_by_path_ = std::move(next_map);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    expected_disk_version_ = obs;
+                    write_failed_ = false;
+                    disk_conflict_ = false;
+                    has_observed_disk_version_ = false;
+                    if (!handover_ok && had_pending) {
+                        handover_unconfirmed_ = true;
+                        save_warning_ = u8"已落盘但换库交接映射未更新，请重新确认";
+                    } else {
+                        handover_unconfirmed_ = false;
+                        save_warning_.clear();
+                    }
+                    state_ = std::move(next_st);
+                    ui_revision_counter_ = next_ui;
+                    rebuild_active_snapshot_locked();
+                }
+                return response((!handover_ok && had_pending) ? 500 : 200, zero_config_panel_state());
+            }
+            if (wr == StateWriteOutcome::DiskVersionConflict) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    disk_conflict_ = true;
+                    observed_disk_version_ = obs;
+                    has_observed_disk_version_ = true;
+                    save_warning_ = u8"状态文件已被其他修改更新，请确认采用磁盘最新状态";
+                }
+                return error_resp(409, "disk_version_conflict");
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                write_failed_ = true;
+                save_warning_ = u8"未落盘，重启丢失";
+            }
+        }
+        if (handover_ && !p_hash.empty()) {
+            HandoverPendingEntry pe;
+            pe.expected_disk_version = expected_disk_version_;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pe.disk_conflict = disk_conflict_;
+                pe.has_observed_disk_version = has_observed_disk_version_;
+                pe.observed_disk_version = observed_disk_version_;
+                pe.save_warning = save_warning_;
+            }
+            pe.state = next_st;
+            auto next_map = handover_pending_by_path_;
+            next_map[p_hash] = std::move(pe);
+            std::string herr;
+            if (!publish_handover_under_state_op(p_hash, next_ui, next_map, herr)) {
+                return error_resp(500, u8"交接映射准备失败，已保留原状态");
+            }
+            handover_pending_by_path_ = std::move(next_map);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            state_ = std::move(next_st);
+            ui_revision_counter_ = next_ui;
+            rebuild_active_snapshot_locked();
+        }
+        return response(200, zero_config_panel_state());
+    };
+
+    if (method == "POST" && path == "/state/confirm-recover") {
+        const auto* act = input.find("action");
+        if (!act || !act->is_string()) return error_resp(400, u8"缺少恢复动作");
+        if (act->as_string() == "save_memory") {
+            if (disk_conflict_) return error_resp(409, "disk_version_conflict");
+            PersistedState cur_copy;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cur_copy = state_;
+            }
+            return commit_next(std::move(cur_copy), true);
+        }
+        if (act->as_string() == "reload_disk") {
+            PersistedState disk_st;
+            std::string lerr;
+            if (load_state_file(state_file_path_, disk_st, lerr) != StateLoadOutcome::Ok) {
+                return error_resp(409, u8"磁盘状态文件读取失败，已保留当前待存状态");
+            }
+            const std::string p_hash = state_file_path_.empty() ? std::string() : state_path_hash(state_file_path_);
+            const uint64_t next_ui = ui_revision_counter_ + 1;
+            auto next_map = handover_pending_by_path_;
+            if (!p_hash.empty()) next_map.erase(p_hash);
+            std::string herr;
+            if (!publish_handover_under_state_op(p_hash, next_ui, next_map, herr)) {
+                return error_resp(500, u8"交接映射更新失败，已保留当前待存状态");
+            }
+            handover_pending_by_path_ = std::move(next_map);
+            const uint64_t new_disk_ver = disk_st.disk_version;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                expected_disk_version_ = new_disk_ver;
+                state_ = std::move(disk_st);
+                sync_entry_seq_floor_locked(state_);
+                write_failed_ = false;
+                handover_unconfirmed_ = false;
+                disk_conflict_ = false;
+                has_observed_disk_version_ = false;
+                state_corrupt_ = false;
+                save_warning_.clear();
+                ui_revision_counter_ = next_ui;
+                rebuild_active_snapshot_locked();
+            }
+            return response(200, zero_config_panel_state());
+        }
+        return error_resp(400, u8"不支持的恢复动作");
+    }
+
+    if (disk_conflict_) return error_resp(409, "disk_version_conflict");
+
+    PersistedState next;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        next = state_;
+    }
+    if (method == "PUT" && path == "/params") {
+        const auto* trigger = input.find("trigger_turns");
+        const auto* keep = input.find("keep_turns");
+        int64_t t = 0, k = 0;
+        if (!trigger || !keep || !trigger->as_int64(t) || !keep->as_int64(k) ||
+            t < 2 || k < 1 || k >= t || t > (std::numeric_limits<int>::max)()) {
+            return error_resp(400, u8"轮数必须为整数，触发轮数至少 2，保留轮数至少 1 且小于触发轮数");
+        }
+        next.trigger_turns = static_cast<int>(t);
+        next.keep_turns = static_cast<int>(k);
+        return commit_next(std::move(next), false);
+    }
+
+    if (method == "PUT" && path == "/settings") {
+        const auto* ae = input.find("auto_enroll_enabled");
+        if (!ae || !ae->is_bool()) return error_resp(400, u8"缺少自动收录开关参数");
+        const bool was = next.auto_enroll_enabled;
+        next.auto_enroll_enabled = ae->as_bool();
+        if (!was && next.auto_enroll_enabled) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t seq = ++entry_seq_counter_;
+            next.auto_reopen_seq = seq;
+            next.entry_seq_high_water = std::max(next.entry_seq_high_water, seq);
+        }
+        return commit_next(std::move(next), false);
+    }
+
+    if (method == "POST" && path == "/records/clear") {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t seq = ++entry_seq_counter_;
+            next.records_clear_seq = seq;
+            next.entry_seq_high_water = std::max(next.entry_seq_high_water, seq);
+        }
+        auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        next.records_clear_wall_ns = now_ns;
+        next.records.clear();
+        return commit_next(std::move(next), false);
+    }
+
+    if (path == "/rules" && method == "DELETE") {
+        const auto* id = input.find("id");
+        if (!id || !id->is_string()) return error_resp(400, u8"缺少规则编号");
+        auto found = std::find_if(next.rules.begin(), next.rules.end(),
+                                  [&](const FoldRule& r) { return r.id == id->as_string(); });
+        if (found == next.rules.end()) return error_resp(404, u8"规则已不存在");
+        if (!found->provider_key.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t seq = ++entry_seq_counter_;
+            next.deleted_rule_seqs[found->provider_key] = seq;
+            next.entry_seq_high_water = std::max(next.entry_seq_high_water, seq);
+        }
+        if (found->pending_provider) {
+            for (const auto& aid : found->legacy_auth_ids) {
+                if (std::find(next.cancelled_legacy_auth_ids.begin(), next.cancelled_legacy_auth_ids.end(), aid) ==
+                    next.cancelled_legacy_auth_ids.end()) {
+                    next.cancelled_legacy_auth_ids.push_back(aid);
+                }
+            }
+        }
+        next.rules.erase(found);
+        return commit_next(std::move(next), false);
+    }
+
+    if (path == "/rules" && (method == "POST" || method == "PUT")) {
+        const auto* supplied = input.find("rule");
+        if (!supplied || !supplied->is_object()) return error_resp(400, u8"缺少规则内容");
+        JsonValue value = *supplied;
+        if (method == "POST") value.set("id", JsonValue::make_string(new_rule_id()));
+        FoldRule rule;
+        if (!parse_fold_rule(value, rule)) return error_resp(400, u8"规则无效，空选模型或待选择供应商不能启用");
+        auto prev = std::find_if(next.rules.begin(), next.rules.end(),
+                                 [&](const FoldRule& r) { return r.id == rule.id; });
+        if (method == "PUT" && prev == next.rules.end()) return error_resp(404, u8"规则已不存在");
+        const ProviderEntry* prov = nullptr;
+        for (const auto& item : catalog_copy.providers) {
+            if (public_provider_key(item.provider_key) == rule.provider_key) { prov = &item; break; }
+        }
+        if (!prov) {
+            if (prev == next.rules.end() || rule.enabled || public_provider_key(prev->provider_key) != rule.provider_key) {
+                return error_resp(400, u8"请明确选择当前有效供应商");
+            }
+            rule.provider_key = prev->provider_key;
+            rule.provider_type = prev->provider_type;
+            rule.provider_name = prev->provider_name;
+            rule.base_url = prev->base_url;
+            rule.legacy_auth_ids = prev->legacy_auth_ids;
+            rule.allowed_auth_ids = prev->allowed_auth_ids;
+            rule.auto_enrolled = prev->auto_enrolled;
+            rule.pending_provider = prev->pending_provider;
+        } else {
+            if (prov->ambiguous && rule.enabled) return error_resp(400, u8"供应商身份不明确，不能绑定");
+            rule.provider_key = prov->provider_key;
+            rule.provider_type = prov->provider_type;
+            rule.provider_name = prov->provider_name;
+            rule.base_url = prov->base_url;
+            rule.pending_provider = false;
+            rule.legacy_auth_ids.clear();
+            // Finding #6: Preserve credential scope & auto_enrolled tag on same-provider edit/toggle!
+            if (prev != next.rules.end() && prev->provider_key == rule.provider_key) {
+                rule.allowed_auth_ids = prev->allowed_auth_ids;
+                rule.auto_enrolled = prev->auto_enrolled;
+            }
+        }
+        rule.manually_disabled = !rule.enabled;
+        if (rule.enabled && !ready && !handover_unconfirmed_) {
+            return error_resp(409, u8"运行目录尚未就绪，请核对应用或完成受控重启");
+        }
+        if (method == "POST") next.rules.push_back(std::move(rule));
+        else *prev = std::move(rule);
+        return commit_next(std::move(next), false);
+    }
+
+    return error_resp(404, u8"接口不存在");
 }
 
 } // namespace xctf

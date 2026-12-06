@@ -31,7 +31,10 @@ struct FoldRule {
     std::vector<std::string> models;
     bool enabled = false;
     bool pending_provider = false;
+    bool auto_enrolled = false;
+    bool manually_disabled = false;
     std::vector<std::string> legacy_auth_ids;
+    std::vector<std::string> allowed_auth_ids;
 };
 
 // Full plugin configuration (keeps trigger_turns/keep_turns directly accessible for folder.cpp).
@@ -51,6 +54,7 @@ struct PluginConfig {
     bool rules_migrated = false;
     std::vector<FoldRule> rules;
     std::string management_server_id;
+    std::string data_dir;
     std::string last_commit_id;
     bool management_url_valid = true;
     bool has_enabled = false;

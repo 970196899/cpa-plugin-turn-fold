@@ -105,6 +105,302 @@ bool runtime_catalog_matches(const ProviderCatalog& catalog, const JsonValue& re
     return true;
 }
 
+bool is_closed_static_provider_type(std::string_view provider_type) {
+    return provider_type == "gemini" ||
+           provider_type == "interactions" ||
+           provider_type == "claude" ||
+           provider_type == "codex" ||
+           provider_type == "xai" ||
+           provider_type == "openai-compatibility" ||
+           provider_type == "vertex";
+}
+
+bool is_closed_static_auth_id(std::string_view auth_id) {
+    return starts_with(auth_id, "gemini:apikey:") ||
+           starts_with(auth_id, "gemini-interactions:apikey:") ||
+           starts_with(auth_id, "claude:apikey:") ||
+           starts_with(auth_id, "codex:apikey:") ||
+           starts_with(auth_id, "xai:apikey:") ||
+           starts_with(auth_id, "openai-compatibility:") ||
+           starts_with(auth_id, "vertex:apikey:");
+}
+
+bool is_positive_auto_enroll_entry(std::string_view entry_path, std::string_view source_format) {
+    if (entry_path == "/v1/messages") return source_format == "claude";
+    if (entry_path == "/v1/chat/completions") return source_format == "openai";
+    if (entry_path == "/v1/responses" || entry_path == "/backend-api/codex/responses") {
+        return source_format == "openai-response" || source_format == "codex";
+    }
+    return false;
+}
+
+bool is_turn_limit_error_text(std::string_view err_text) {
+    if (err_text.empty()) return false;
+    // Chinese turn-limit signatures (e.g. "当前会话模型已回复 105 轮，达到上限")
+    if (err_text.find(u8"轮") != std::string_view::npos &&
+        (err_text.find(u8"上限") != std::string_view::npos ||
+         err_text.find(u8"限制") != std::string_view::npos ||
+         err_text.find(u8"已回复") != std::string_view::npos ||
+         err_text.find(u8"超出") != std::string_view::npos)) {
+        return true;
+    }
+    std::string lower = go_to_lower_utf8(err_text);
+    return lower.find("session_turn_limit_exceeded") != std::string::npos ||
+           lower.find("turn_limit_exceeded") != std::string::npos ||
+           lower.find("turn limit") != std::string::npos ||
+           lower.find("turns limit") != std::string::npos ||
+           lower.find("max turns") != std::string::npos ||
+           lower.find("maximum turns") != std::string::npos ||
+           lower.find("reply limit") != std::string::npos;
+}
+
+bool has_ws_upgrade_headers(const JsonValue* headers, const JsonValue* metadata) {
+    if (metadata && metadata->is_object()) {
+        if (const auto* d = metadata->find("disallow_free_auth"); d && d->is_bool() && d->as_bool()) {
+            return true;
+        }
+    }
+    if (!headers || !headers->is_object()) return false;
+    for (const auto& kv : headers->as_object()) {
+        std::string key = go_to_lower_utf8(kv.first);
+        if (key == "sec-websocket-key" || key == "sec-websocket-version") return true;
+        if (key == "upgrade") {
+            if (kv.second.is_string() && go_to_lower_utf8(kv.second.as_string()).find("websocket") != std::string::npos) {
+                return true;
+            }
+            if (kv.second.is_array()) {
+                for (const auto& item : kv.second.as_array()) {
+                    if (item.is_string() && go_to_lower_utf8(item.as_string()).find("websocket") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool parse_rfc3339_utc_ns(std::string_view ts, int64_t& out_ns) {
+    out_ns = 0;
+    if (ts.size() < 20) return false;
+    auto parse_part = [&](size_t pos, size_t len, int& val) -> bool {
+        if (pos + len > ts.size()) return false;
+        int v = 0;
+        for (size_t i = 0; i < len; ++i) {
+            char c = ts[pos + i];
+            if (c < '0' || c > '9') return false;
+            v = v * 10 + (c - '0');
+        }
+        val = v;
+        return true;
+    };
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (!parse_part(0, 4, year) || ts[4] != '-' ||
+        !parse_part(5, 2, month) || ts[7] != '-' ||
+        !parse_part(8, 2, day) || (ts[10] != 'T' && ts[10] != 't') ||
+        !parse_part(11, 2, hour) || ts[13] != ':' ||
+        !parse_part(14, 2, minute) || ts[16] != ':' ||
+        !parse_part(17, 2, second)) return false;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return false;
+
+    size_t idx = 19;
+    int64_t frac_ns = 0;
+    if (idx < ts.size() && ts[idx] == '.') {
+        ++idx;
+        int digits = 0;
+        int64_t mul = 100000000;
+        while (idx < ts.size() && ts[idx] >= '0' && ts[idx] <= '9') {
+            if (mul > 0) {
+                frac_ns += (ts[idx] - '0') * mul;
+                mul /= 10;
+            }
+            ++digits;
+            ++idx;
+        }
+        if (digits == 0) return false;
+    }
+    int tz_offset_sec = 0;
+    if (idx >= ts.size()) return false;
+    if (ts[idx] == 'Z' || ts[idx] == 'z') {
+        if (idx + 1 != ts.size()) return false;
+    } else if (ts[idx] == '+' || ts[idx] == '-') {
+        int sign = (ts[idx] == '+') ? 1 : -1;
+        int tzh = 0, tzm = 0;
+        if (idx + 6 != ts.size() || !parse_part(idx + 1, 2, tzh) || ts[idx + 3] != ':' || !parse_part(idx + 4, 2, tzm)) {
+            return false;
+        }
+        tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
+    } else {
+        return false;
+    }
+
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm)
+    int64_t y = year - (month <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t m = month;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    int64_t secs = days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_sec;
+    out_ns = secs * 1000000000LL + frac_ns;
+    return true;
+}
+
+void append_trigger_record(std::vector<TriggerRecord>& records, TriggerRecord rec) {
+    if (!rec.stable_key.empty()) {
+        for (auto it = records.begin(); it != records.end(); ++it) {
+            if (it->stable_key == rec.stable_key) {
+                rec.count = it->count + 1;
+                records.erase(it);
+                break;
+            }
+        }
+    }
+    records.insert(records.begin(), std::move(rec));
+    if (records.size() > kMaxTriggerRecords) {
+        records.resize(kMaxTriggerRecords);
+    }
+}
+
+AutoEnrollDecision evaluate_terminal_auto_enroll(const TerminalRequestEvidence& ev,
+                                                 std::string& out_status_label,
+                                                 std::string& out_reason) {
+    out_status_label.clear();
+    out_reason.clear();
+    if (ev.outcome != "failed") {
+        return AutoEnrollDecision::Ignore;
+    }
+    const bool turn_limit = is_turn_limit_error_text(ev.error_message);
+    if (ev.status_code != 400) {
+        if (turn_limit) {
+            out_status_label = u8"只记不收（非 400 终态）";
+            out_reason = "non_400_status";
+            return AutoEnrollDecision::RecordOnly;
+        }
+        return AutoEnrollDecision::Ignore;
+    }
+    if (!turn_limit) {
+        if (ev.observed_turns >= ev.entry_trigger_turns && ev.entry_trigger_turns >= 2) {
+            out_status_label = u8"疑似轮数限制，未自动开启";
+            out_reason = "generic_400_at_threshold";
+            return AutoEnrollDecision::RecordSuspected;
+        }
+        return AutoEnrollDecision::Ignore;
+    }
+    // Below: status_code == 400 && turn_limit == true
+    if (ev.has_ws_upgrade_header || ev.observed_websocket_event) {
+        out_status_label = u8"只记不收（WebSocket 请求）";
+        out_reason = "websocket";
+        return AutoEnrollDecision::RecordOnly;
+    }
+    if (!is_positive_auto_enroll_entry(ev.entry_path, ev.source_format)) {
+        out_status_label = u8"只记不收（非对话生成入口）";
+        out_reason = "excluded_entry_path";
+        return AutoEnrollDecision::RecordOnly;
+    }
+    if (ev.has_emitted_stream_chunk) {
+        out_status_label = u8"只记不收（已出流后报错）";
+        out_reason = "post_first_chunk_stream_error";
+        return AutoEnrollDecision::RecordOnly;
+    }
+    if (ev.after_auth_count != 1 || ev.multi_auth_or_model_retry) {
+        out_status_label = u8"只记不收（存在多凭据或换模型重试）";
+        out_reason = "multi_attempt";
+        return AutoEnrollDecision::RecordOnly;
+    }
+    if (!is_closed_static_auth_id(ev.auth_id) || !is_closed_static_provider_type(ev.provider_type)) {
+        out_status_label = u8"只记不收（非静态无刷新凭据家族）";
+        out_reason = "non_static_family";
+        return AutoEnrollDecision::RecordOnly;
+    }
+    if (!ev.directory_epoch_matches || ev.provider_key.empty() || ev.resolved_model.empty()) {
+        out_status_label = u8"只记不收（目录未就绪或模型存在歧义）";
+        out_reason = "directory_or_model_unverified";
+        return AutoEnrollDecision::RecordOnly;
+    }
+    out_status_label = u8"已自动收录并开启折叠";
+    out_reason = "auto_enrolled";
+    return AutoEnrollDecision::AutoEnroll;
+}
+
+CatalogRefreshVerdict evaluate_catalog_hot_refresh(const ProviderCatalog& prev,
+                                                   const ProviderCatalog& next,
+                                                   const JsonValue& runtime_models) {
+    if (!runtime_catalog_matches(next, runtime_models)) {
+        return CatalogRefreshVerdict::RequireRestart;
+    }
+    const auto* result = runtime_models.find("result");
+    const auto* rows = result ? result->find("credentials") : nullptr;
+    if (!rows || !rows->is_array()) return CatalogRefreshVerdict::RequireRestart;
+
+    std::unordered_map<std::string, std::unordered_set<std::string>> runtime_by_id;
+    for (const auto& row : rows->as_array()) {
+        const auto* id = row.find("id");
+        const auto* models = row.find("models");
+        if (!id || !id->is_string() || !models || !models->is_array()) continue;
+        auto& set = runtime_by_id[id->as_string()];
+        for (const auto& m : models->as_array()) {
+            if (m.is_string()) set.insert(m.as_string());
+        }
+    }
+
+    auto exposed_map_of = [](const ProviderCredential& cred) {
+        std::unordered_map<std::string, std::unordered_set<std::string>> map;
+        for (const auto& m : cred.routing_models) {
+            if (model_is_excluded(cred, m)) continue;
+            std::string exposed = m.alias.empty() ? m.name : m.alias;
+            map[exposed].insert(m.name);
+        }
+        return map;
+    };
+
+    std::unordered_map<std::string, const ProviderCredential*> prev_by_id;
+    for (const auto& p : prev.providers) {
+        if (p.ambiguous) continue;
+        for (const auto& c : p.credentials) prev_by_id[c.auth_id] = &c;
+    }
+
+    std::unordered_set<std::string> next_ids;
+    for (const auto& p : next.providers) {
+        if (p.ambiguous) continue;
+        for (const auto& c : p.credentials) {
+            next_ids.insert(c.auth_id);
+            const auto prev_it = prev_by_id.find(c.auth_id);
+            if (prev_it == prev_by_id.end()) continue;
+            const auto prev_map = exposed_map_of(*prev_it->second);
+            const auto next_map = exposed_map_of(c);
+            const auto rt_it = runtime_by_id.find(c.auth_id);
+            const auto* rt_set = (rt_it != runtime_by_id.end()) ? &rt_it->second : nullptr;
+
+            // 1. Deleted exposed model still present in runtime -> RequireRestart
+            for (const auto& kv : prev_map) {
+                if (next_map.find(kv.first) == next_map.end()) {
+                    const std::string prefixed = c.prefix.empty() ? std::string() : (c.prefix + "/" + kv.first);
+                    if (rt_set && (rt_set->count(kv.first) || (!prefixed.empty() && rt_set->count(prefixed)))) {
+                        return CatalogRefreshVerdict::RequireRestart;
+                    }
+                }
+            }
+            // 2. Same exposed name remapped to different upstream model(s) -> RequireRestart
+            for (const auto& kv : next_map) {
+                const auto pit = prev_map.find(kv.first);
+                if (pit != prev_map.end() && pit->second != kv.second) {
+                    return CatalogRefreshVerdict::RequireRestart;
+                }
+            }
+        }
+    }
+
+    // 3. Removed credential still active in runtime -> RequireRestart
+    for (const auto& kv : prev_by_id) {
+        if (!next_ids.count(kv.first) && runtime_by_id.count(kv.first)) {
+            return CatalogRefreshVerdict::RequireRestart;
+        }
+    }
+    return CatalogRefreshVerdict::AutoRecover;
+}
+
 std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const PluginConfig& config,
                                                                           const ProviderCatalog& catalog) {
     auto snapshot = std::make_shared<RuntimeMatchSnapshot>();
@@ -119,7 +415,9 @@ std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const P
         const auto& provider = catalog.providers[provider_it->second];
         if (provider.ambiguous) continue;
         const std::unordered_set<std::string> selected(rule.models.begin(), rule.models.end());
+        const std::unordered_set<std::string> allowed(rule.allowed_auth_ids.begin(), rule.allowed_auth_ids.end());
         for (const auto& key : provider.credentials) {
+            if (!allowed.empty() && !allowed.count(key.auth_id)) continue;
             const auto owners = catalog.by_auth_id.find(key.auth_id);
             if (owners == catalog.by_auth_id.end() || owners->second.size() != 1) continue;
             auto& match = snapshot->credentials[key.auth_id];
@@ -130,6 +428,169 @@ std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const P
         }
     }
     return snapshot;
+}
+
+std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const PersistedState& state,
+                                                                          const ProviderCatalog& catalog) {
+    PluginConfig cfg;
+    cfg.valid = true;
+    cfg.rules_migrated = true;
+    cfg.trigger_turns = state.trigger_turns;
+    cfg.keep_turns = state.keep_turns;
+    cfg.refresh_interval_seconds = state.refresh_interval_seconds;
+    cfg.rules = state.rules;
+    return build_runtime_match_snapshot(cfg, catalog);
+}
+
+PersistedState migrate_legacy_config_to_state(const PluginConfig& legacy,
+                                              const ProviderCatalog* catalog) {
+    PersistedState st;
+    st.state_version = kStateSchemaVersion;
+    st.imported = true;
+    if (legacy.trigger_turns >= 2 && legacy.keep_turns >= 1 && legacy.keep_turns < legacy.trigger_turns) {
+        st.trigger_turns = legacy.trigger_turns;
+        st.keep_turns = legacy.keep_turns;
+    }
+    if (legacy.refresh_interval_seconds > 0) {
+        st.refresh_interval_seconds = legacy.refresh_interval_seconds;
+    }
+    if (legacy.rules_migrated) {
+        st.imported_source = "v0.3.0";
+        st.rules = legacy.rules;
+        return st;
+    }
+    st.imported_source = "v0.2.x";
+    const std::string trimmed_prefix = go_trim_space(legacy.target_name_prefix);
+    if (!catalog) {
+        if (!trimmed_prefix.empty()) st.pending_legacy_prefixes.push_back(trimmed_prefix);
+        std::unordered_set<std::string> seen_auth;
+        for (const auto& auth : legacy.target_auth_ids) {
+            if (auth.empty() || !seen_auth.insert(auth).second) continue;
+            FoldRule rule;
+            rule.id = new_rule_id();
+            rule.pending_provider = true;
+            rule.legacy_auth_ids.push_back(auth);
+            st.rules.push_back(std::move(rule));
+        }
+        return st;
+    }
+
+    std::unordered_set<std::string> manual(legacy.target_auth_ids.begin(), legacy.target_auth_ids.end());
+    std::unordered_set<std::string> consumed;
+    for (const auto& provider : catalog->providers) {
+        const bool prefix_hit = !trimmed_prefix.empty() && starts_with(provider.provider_name, trimmed_prefix);
+        std::vector<std::string> matched_manual;
+        for (const auto& cred : provider.credentials) {
+            if (manual.count(cred.auth_id)) matched_manual.push_back(cred.auth_id);
+        }
+        if (!prefix_hit && matched_manual.empty()) continue;
+        FoldRule rule;
+        rule.id = new_rule_id();
+        rule.provider_type = provider.provider_type;
+        rule.provider_name = provider.provider_name;
+        rule.base_url = provider.base_url;
+        if (provider.ambiguous) {
+            rule.pending_provider = true;
+            for (const auto& cred : provider.credentials) {
+                if (prefix_hit || manual.count(cred.auth_id)) {
+                    rule.legacy_auth_ids.push_back(cred.auth_id);
+                    consumed.insert(cred.auth_id);
+                }
+            }
+        } else {
+            rule.provider_key = provider.provider_key;
+            for (const auto& model : provider.models) rule.models.push_back(model.name);
+            rule.enabled = !rule.models.empty();
+            if (!prefix_hit && matched_manual.size() < provider.credentials.size()) {
+                rule.allowed_auth_ids = matched_manual;
+            }
+            for (const auto& cred : provider.credentials) {
+                if (prefix_hit || manual.count(cred.auth_id)) consumed.insert(cred.auth_id);
+            }
+        }
+        st.rules.push_back(std::move(rule));
+    }
+    for (const auto& auth : legacy.target_auth_ids) {
+        if (auth.empty() || !consumed.insert(auth).second) continue;
+        FoldRule rule;
+        rule.id = new_rule_id();
+        rule.pending_provider = true;
+        rule.legacy_auth_ids.push_back(auth);
+        st.rules.push_back(std::move(rule));
+    }
+    return st;
+}
+
+bool backfill_pending_legacy_state(PersistedState& state,
+                                   const ProviderCatalog& catalog) {
+    bool changed = false;
+    std::unordered_set<std::string> cancelled_auths(state.cancelled_legacy_auth_ids.begin(),
+                                                    state.cancelled_legacy_auth_ids.end());
+    std::unordered_set<std::string> cancelled_prefixes(state.cancelled_legacy_prefixes.begin(),
+                                                       state.cancelled_legacy_prefixes.end());
+    std::unordered_set<std::string> existing_provider_keys;
+    for (const auto& r : state.rules) {
+        if (!r.pending_provider && !r.provider_key.empty()) existing_provider_keys.insert(r.provider_key);
+    }
+
+    // 1. Resolve pending_provider rules with legacy_auth_ids
+    for (auto& rule : state.rules) {
+        if (!rule.pending_provider || rule.legacy_auth_ids.empty()) continue;
+        std::vector<std::string> active_auths;
+        for (const auto& aid : rule.legacy_auth_ids) {
+            if (!cancelled_auths.count(aid)) active_auths.push_back(aid);
+        }
+        if (active_auths.empty()) continue;
+        const ProviderEntry* matched = nullptr;
+        bool multiple = false;
+        for (const auto& aid : active_auths) {
+            const auto it = catalog.by_auth_id.find(aid);
+            if (it == catalog.by_auth_id.end() || it->second.size() != 1) { multiple = true; break; }
+            const auto& p = catalog.providers[it->second[0]];
+            if (p.ambiguous) { multiple = true; break; }
+            if (!matched) matched = &p;
+            else if (matched->provider_key != p.provider_key) { multiple = true; break; }
+        }
+        if (!matched || multiple) continue;
+        rule.pending_provider = false;
+        rule.provider_key = matched->provider_key;
+        rule.provider_type = matched->provider_type;
+        rule.provider_name = matched->provider_name;
+        rule.base_url = matched->base_url;
+        if (rule.models.empty()) {
+            for (const auto& m : matched->models) rule.models.push_back(m.name);
+        }
+        if (active_auths.size() < matched->credentials.size()) {
+            rule.allowed_auth_ids = active_auths;
+        }
+        rule.enabled = !rule.models.empty() && !rule.manually_disabled;
+        existing_provider_keys.insert(matched->provider_key);
+        changed = true;
+    }
+
+    // 2. Resolve pending_legacy_prefixes
+    if (!state.pending_legacy_prefixes.empty()) {
+        for (const auto& prefix : state.pending_legacy_prefixes) {
+            if (prefix.empty() || cancelled_prefixes.count(prefix)) continue;
+            for (const auto& provider : catalog.providers) {
+                if (provider.ambiguous || !starts_with(provider.provider_name, prefix)) continue;
+                if (existing_provider_keys.count(provider.provider_key)) continue;
+                FoldRule rule;
+                rule.id = new_rule_id();
+                rule.provider_key = provider.provider_key;
+                rule.provider_type = provider.provider_type;
+                rule.provider_name = provider.provider_name;
+                rule.base_url = provider.base_url;
+                for (const auto& m : provider.models) rule.models.push_back(m.name);
+                rule.enabled = !rule.models.empty();
+                existing_provider_keys.insert(provider.provider_key);
+                state.rules.push_back(std::move(rule));
+                changed = true;
+            }
+        }
+        state.pending_legacy_prefixes.clear();
+    }
+    return changed;
 }
 
 std::string new_rule_id() {
@@ -390,8 +851,10 @@ JsonValue management_registration() {
     JsonValue result = JsonValue::make_object();
     JsonValue routes = JsonValue::make_array();
     for (const auto& route : {std::pair<const char*, const char*>{"GET", "/state"},
-            {"POST", "/refresh"}, {"POST", "/rules"}, {"PUT", "/rules"},
-            {"DELETE", "/rules"}, {"PUT", "/params"}}) {
+            {"POST", "/refresh"}, {"POST", "/catalog-sync"},
+            {"POST", "/rules"}, {"PUT", "/rules"}, {"DELETE", "/rules"},
+            {"PUT", "/params"}, {"PUT", "/settings"},
+            {"POST", "/records/clear"}, {"POST", "/state/confirm-recover"}}) {
         JsonValue row = JsonValue::make_object();
         row.set("Method", JsonValue::make_string(route.first));
         row.set("Path", JsonValue::make_string(std::string("/plugins/xingchi-turn-fold") + route.second));
@@ -400,8 +863,8 @@ JsonValue management_registration() {
     JsonValue resources = JsonValue::make_array();
     JsonValue resource = JsonValue::make_object();
     resource.set("Path", JsonValue::make_string("/open"));
-    resource.set("Menu", JsonValue::make_string(u8"历史折叠"));
-    resource.set("Description", JsonValue::make_string(u8"按供应商和指定模型配置对话历史折叠"));
+    resource.set("Menu", JsonValue::make_string(u8"破除百限"));
+    resource.set("Description", JsonValue::make_string(u8"零配置自动折叠超长对话历史，触限自动收录站点与模型"));
     resources.as_array().push_back(std::move(resource));
     result.set("Routes", std::move(routes));
     result.set("Resources", std::move(resources));

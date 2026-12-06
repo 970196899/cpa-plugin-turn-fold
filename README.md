@@ -1,75 +1,49 @@
-# xingchi-turn-fold v0.3.0
+# 破除百限 (`xingchi-turn-fold` v0.4.0)
 
-CLIProxyAPI 8.1.15 的历史折叠插件。长对话达到触发轮数时，将早期历史按原有算法折叠为文本，保留尾部消息、系统提示和工具结果。新版在 CPA 内提供「历史折叠」入口，以实际供应商和显式模型限定生效范围。
+CLIProxyAPI 8.1.15 的零配置对话历史折叠插件（保留原插件 ID `xingchi-turn-fold` 与商店源以支持平滑升级）。长对话达到触发轮数时，将早期历史按原有算法折叠为文本，保留尾部消息、系统提示和工具结果，并在未配置站点触发轮数限制 `400` 时自动收录并开启折叠。
 
-## 配置与使用
+## 零配置即用
 
-在 CPA 插件配置页核实并设置：
+不再需要填写 `management_server_id`、`management_url` 或 `management_key`，启用插件即可使用：
 
 ```yaml
 plugins:
+  enabled: true
   configs:
     xingchi-turn-fold:
       enabled: true
-      management_url: http://127.0.0.1:8317
-      management_key: "在本机填写管理口令"
-      management_server_id: "从可信 CPA 配置页独立核实的实例 UUID"
+      # data-dir: "" # 可选，留空默认存放在 CPA 配置目录下的 xingchi-turn-fold-data/state.json
       trigger_turns: 95
       keep_turns: 40
       refresh_interval_seconds: 60
 ```
 
-`management_server_id` 为必填固定值，不自动学习服务器返回的编号。缺号时后台零连接、零口令；升级前请先填入。缺号冷启动仅保留本地已有的 `target_auth_ids` 精确匹配，名称前缀自动识别暂时透传。首次响应编号不匹配后，周期刷新和手动刷新均停止；错实例锁在同一 CPA 进程换 DLL 后仍保留，只保存连接摘要、不保存明文口令，必须在 CPA 插件配置页修正连接配置才能重新校验。
+- **文件模式定位**：有 `-config`/`--config` 仅读该路径（兼容相对/绝对），否则仅读工作目录 `config.yaml`，不跨目录猜测；检测到 Home/Postgres/对象存储/Git 等非文件模式时自动暂停并提示不支持。
+- **独立持久化**：规则、参数与最近 `50` 条触发记录保存至 `xingchi-turn-fold-data/state.json`（不回写 `config.yaml`，绝不写入 `.shadow` 或系统临时缓存）。首次从 `v0.2.x` 或 `v0.3.0` 升级时自动导入并落盘。
+- **口令记忆与停发**：打开 CPA 菜单「破除百限」，首次手填当前站点管理口令验证通过后，持久化保存在本插件同源隔离存储（IndexedDB `xctf-auth-db`），刷新/重开免重输；不读取也不登出主面板。同源多标签页支持原子撤销与「清除口令」，存储不可用时自动退回本页内存手填。
 
-明文 HTTP 只允许字面环回地址 `127.0.0.1` 或 `[::1]`；远程管理地址须使用证书校验通过的 HTTPS。实例编号是在鉴权后核对，不能在第一次发送口令前识别错误的本机服务，因此请先核实管理地址和端口。插件不转发历史折叠页输入的口令到管理连接，也不读取 CPA 登录存储。
+## 触发自动收录与维护流程
 
-打开 CPA 菜单「历史折叠」，输入当前页面的 CPA 管理口令；口令仅存页面内存，关闭页面即丢弃。顶部提供「添加规则」「刷新供应商」，每条规则可「编辑」「删除」或启停。添加和编辑弹窗包含供应商选择、模型多选、「保存」「取消」；空选模型可以禁用保存，但不能启用。参数区提供「触发轮数」「保留轮数」「保存参数」，没有专用快捷键。
+- **正向自动收录范围**：仅对普通 `POST` 非 WebSocket 对话生成入口（`/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/backend-api/codex/responses`）且命中封闭静态无刷新凭据家族（`gemini`、`interactions`、`claude`、`codex`、`xai`、`openai-compatibility`、`vertex`），在非取消失败 `400`、未出流分块、单次可见选路且错误文本命中轮数限制特征时自动收录并启用（不改用户阈值；人工停用恒优先）。计数/压缩/WebSocket/已出流/OAuth/多凭据重试一律只记不收；达阈值通用 `400` 记「疑似轮数限制，未自动开启」。
+- **修改供应商时的维护流程**：修改供应商、模型或别名前，请先在「破除百限」面板停用对应站点规则；无法证实的热变更或删除未确认将保持暂停直至受控重启。
 
-规则仅在当前非歧义供应商、选中凭据与已选模型同时匹配时生效。他站同名模型、同站未选模型、失效或无法唯一确认的对象原样透传。模型选择使用实际名称，页面同时展示已配置别名；共享别名池按实际选中的模型判断。普通模型与字面带括号模型（如 `m` 与 `m(high)`）共享别名而无法区分时一律透传，可能漏折，不扩大到其他模型。
+## 折叠算法（保持不变）
 
-## 迁移和保存
-
-有有效实例编号的首次升级，将旧名称前缀及手填凭据迁为普通可编辑规则，初选迁移时明确配置的模型，并继承当前有效全局参数。无法定位或碰撞的凭据保留为「待选择供应商」，无明确模型的条目显示「待选择模型」，均不生效；可编辑修正或删除。新增供应商和模型不会自动勾选。
-
-规则、参数和迁移标记只保存在运行 CPA 的 `config.yaml` 中 `plugins.configs.xingchi-turn-fold`。不建立规则文件，旧字段保留但在迁移完成后被严格忽略，删除最后一条规则也不会因重启或升级重新迁入。
-
-保存使用 v8 配置接口的 `ETag`、`If-Match` 和条件 PATCH，不覆盖供应商、其他插件或宿主的 `enabled`、`priority` 等字段。冲突等确定未写时保留原有效配置；500、断连、超时或取消可能已落盘，会回读核对提交标识。已落盘但应用未确认显示「已写入，运行生效待确认」；无法核实显示「结果未知」，冻结再次写入，先刷新核对，不盲重写。
-
-## 修改供应商时的维护流程
-
-1. 先在历史折叠页停用相关规则，确认显示「运行中已停用」。未能确认时停止操作，不提交宿主变更。
-2. 再通过 CPA 原管理界面修改供应商、模型或别名。插件收到重载事件即暂停规则；刷新中、刷新失败或应用未确认均透传。回调前的短窗口不作零误折保证。
-3. CPA 8.1.15 无法证明完整路由热切换完成时，保持暂停并受控重启。记录旧 CPA 的 PID、创建时间、启动文件路径和 SHA-256，确认旧进程已退出，再用已定稿的绝对路径启动：`cli-proxy-api.exe -config "C:\明确路径\config.yaml"`。核对就绪期间不改配置。
-4. 新进程须核对实例、实际启动文件指纹、配置应用、运行凭据与模型目录。同进程换 DLL、手动刷新或保存参数不能解除「待重启」。重复启动回调仅在原启动文件身份、时间和内容证据仍一致时重新核对；把旧内容写回磁盘不能证明运行已回滚。换 DLL 失败时，宿主回滚旧实例可恢复管理连接，身份锁和「待重启」状态仍保留。
-5. 目录确认就绪后，再手动启用已停用规则，并用代理请求验证。规则不会被重启或刷新自动启用。
-
-## 折叠内容
-
-支持 Claude Messages、OpenAI Chat Completions 和 OpenAI Responses／Codex 入口。默认触发 `95`、保留 `40`，步长 `55`，折叠轮数为 `F = floor((N - 40) / 55) * 55`；参数沿用既有合法性约束，不增加隐式封顶。
-
-保留模型文字、工具名、工具入参、工具结果与非图片文档完整 JSON；思考块按原规则处理，图片替换为 `[图片已省略]`，异常结构原样通过。Claude Messages 的早期与边界 `system`／`developer` 文本按顺序保留；Chat 和 Responses 的边界提示保留在尾部。此功能不重置上游会话，不自动探测供应商限制。
+支持 Claude Messages、OpenAI Chat Completions 和 OpenAI Responses／Codex 三大协议。默认触发 `95`、保留 `40`，步长 `55`，折叠轮数为 `F = floor((N - 40) / 55) * 55`（约束：`trigger_turns >= 2`、`keep_turns >= 1`、`keep_turns < trigger_turns`）。
 
 ## 构建与测试
 
 Windows C++17／MSVC，默认工具链入口 `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`。
 
 ```powershell
-# 构建 DLL 和测试后跑全部测试
+# 构建 DLL（xingchi-turn-fold-v0.4.0.dll）并运行全部单元测试
 .\build.ps1
-# 只构建，不运行测试
-.\build.ps1 -BuildOnly
 # 隔离输出并只跑指定用例
-.\build.ps1 -OutputDir "C:\临时目录\turn-fold" -Case @('test_management_routes_and_redaction','test_management_crud_and_concurrency')
+.\build.ps1 -OutputDir "C:\临时目录\turn-fold" -Case @('test_panel_html_zero_config_and_auth_contract')
 ```
-
-`-TestOnly` 保留旧的仅编译测试行为，需要同目录已有当前版本 DLL。不要把局部测试或 HTML 语法检查当成真实宿主和浏览器验收。
-
-主要文件：`src/folder.cpp` 为折叠算法；`src/provider_autodetect.*` 为供应商和模型目录；`src/config.*` 为旧／新配置解析；`src/management.*` 为迁移、条件保存、状态投影；`src/plugin_core.*` 为生命周期、匹配和管理分发；`src/panel_html.hpp` 为内嵌页面；`tests/test_main.cpp` 为对应测试。
 
 ## 插件商店源
 
 ```text
 https://raw.githubusercontent.com/970196899/cpa-plugin-turn-fold/main/registry.json
 ```
-
-本地开发产物不会自动发布或部署。上线前应使用目标 CPA 构建完成隔离验收。

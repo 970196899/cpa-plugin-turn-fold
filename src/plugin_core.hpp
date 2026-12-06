@@ -27,7 +27,12 @@ struct HostBootContext {
     uint64_t process_id = 0;
     uint64_t created_at = 0;
     uint64_t config_modified_at = 0;
+    bool is_non_file_mode = false;
+    std::string non_file_mode_reason;
+    std::string working_dir;
+    std::string config_dir;
     std::string config_path;
+    std::string config_error;
     std::string config_sha256;
     std::string plugin_fingerprint;
     std::string startup_catalog_fingerprint;
@@ -38,6 +43,7 @@ struct HostBootContext {
     std::function<bool(std::string_view)> save_identity_lock;
     std::function<std::string()> read_identity_lock;
     std::function<bool()> startup_config_unchanged;
+    std::function<bool(std::string& out_yaml, std::string& out_sha256, std::string& out_err)> read_disk_config;
 };
 
 bool startup_evidence_matches(const HostBootContext& boot,
@@ -88,18 +94,63 @@ private:
     int handle_register_or_reconfigure(std::string_view request, std::string& response_envelope);
     int handle_intercept_before(std::string_view request, std::string& response_envelope);
     int handle_intercept_after(std::string_view request, std::string& response_envelope);
+    int handle_intercept_stream_chunk(std::string_view request, std::string& response_envelope);
+    int handle_websocket_response_event(std::string_view request, std::string& response_envelope);
     int handle_request_complete(std::string_view request, std::string& response_envelope);
     int handle_management(std::string_view request, std::string& response_envelope);
     JsonValue panel_state() const;
     void run_rules_refresh(uint64_t observed_gen, RefreshConfig refresh_cfg,
                            std::shared_ptr<HttpCancelState> cancel) noexcept;
     void require_restart_locked();
+    void apply_auto_enroll_or_record(const TerminalRequestEvidence& ev,
+                                     uint64_t entry_seq,
+                                     uint64_t ctx_directory_epoch,
+                                     int64_t completed_wall_ns,
+                                     bool eligible_at_entry);
+    std::string current_ui_revision_locked() const;
+    void sync_entry_seq_floor_locked(const PersistedState& st);
+    bool publish_handover_under_state_op(const std::string& active_path_hash,
+                                         uint64_t ui_counter,
+                                         const std::unordered_map<std::string, HandoverPendingEntry>& pending_map,
+                                         std::string& out_err);
+    void rebuild_active_snapshot_locked();
+    void init_zero_config_session(const PluginConfig& parsed,
+                                  std::string_view lifecycle_fp,
+                                  uint64_t expected_catalog_epoch);
+    bool apply_catalog_yaml(std::string_view raw_yaml,
+                            std::string_view sha256,
+                            bool require_fingerprint_match,
+                            std::string& out_err,
+                            uint64_t expected_catalog_epoch);
+    void run_local_catalog_refresh();
+    JsonValue zero_config_panel_state() const;
+    int handle_zero_config_management(const std::string& method,
+                                      const std::string& path,
+                                      const JsonValue& req,
+                                      std::string& response_envelope);
 
     struct RouteContext {
         std::string routed_model;
         std::string requested_model;
         std::string source_format;
         uint64_t generation = 0;
+        uint64_t entry_seq = 0;
+        uint64_t directory_epoch = 0;
+        int entry_trigger_turns = 95;
+        int entry_keep_turns = 40;
+        bool auto_enroll_eligible_at_entry = false;
+        std::string entry_path;
+        bool has_ws_upgrade_header = false;
+        int after_auth_count = 0;
+        std::string auth_id;
+        std::string actual_model;
+        std::string provider_key;
+        std::string provider_type;
+        std::string resolved_model;
+        bool multi_auth_or_model_retry = false;
+        int observed_turns = -1;
+        bool has_emitted_stream_chunk = false;
+        bool observed_websocket_event = false;
     };
 
     HostCallFn host_call_;
@@ -107,6 +158,30 @@ private:
     LocalHttpGetFn http_get_;
     std::unique_ptr<HostConfigClient> config_client_;
     std::mutex config_op_mu_;
+    std::mutex state_op_mu_;
+    PersistedState state_;
+    std::string state_file_path_;
+    std::string state_lineage_;
+    uint64_t ui_revision_counter_ = 1;
+    uint64_t expected_disk_version_ = 0;
+    uint64_t observed_disk_version_ = 0;
+    bool has_observed_disk_version_ = false;
+    uint64_t catalog_epoch_ = 1;
+    uint64_t entry_seq_counter_ = 0;
+    bool state_loaded_ = false;
+    bool state_corrupt_ = false;
+    bool write_failed_ = false;
+    bool handover_unconfirmed_ = false;
+    bool handover_corrupt_ = false;
+    bool disk_conflict_ = false;
+    bool needs_browser_fallback_ = false;
+    bool catalog_ready_ = false;
+    bool zero_config_mode_ = false;
+    std::string directory_message_;
+    std::string save_warning_;
+    std::string verified_catalog_sha256_;
+    std::unique_ptr<HandoverManager> handover_;
+    std::unordered_map<std::string, HandoverPendingEntry> handover_pending_by_path_;
     std::string verified_catalog_;
     std::string applied_commit_id_;
     ProviderCatalog catalog_;

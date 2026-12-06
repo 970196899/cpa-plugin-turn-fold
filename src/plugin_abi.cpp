@@ -12,6 +12,7 @@
 
 #include "plugin_core.hpp"
 #include "sha256.hpp"
+#include "state_store.hpp"
 
 extern "C" {
 
@@ -75,99 +76,103 @@ std::shared_ptr<xctf::HostBootContext> capture_boot_context() {
         const std::wstring wide(value.begin(), value.end());
         return SetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_RUNTIME", wide.c_str()) != 0;
     };
-    // 错实例锁在同一宿主进程中跨 DLL 保留，仅含带进程身份的连接摘要。
-    const auto current_prefix = std::to_string(boot->process_id) + ":" + std::to_string(boot->created_at) + ":";
-    boot->read_identity_lock = [current_prefix]() -> std::string {
-        wchar_t identity_lock[256] = {};
-        SetLastError(ERROR_SUCCESS);
-        const DWORD lock_size = GetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_IDENTITY_LOCK", identity_lock, 256);
-        if (lock_size >= 256 || (!lock_size && GetLastError() != ERROR_ENVVAR_NOT_FOUND && GetLastError() != ERROR_SUCCESS)) return "invalid";
-        std::string recorded;
-        for (DWORD i = 0; i < lock_size; ++i) {
-            if (identity_lock[i] > 127) return "invalid";
-            recorded.push_back(static_cast<char>(identity_lock[i]));
-        }
-        if (recorded.compare(0, current_prefix.size(), current_prefix) == 0) return recorded.substr(current_prefix.size());
-        return {};
+    // 清理旧版残留实例锁（v0.4.0 零配置模式不再启用实例锁）
+    SetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_IDENTITY_LOCK", nullptr);
+
+    // 采集进程工作目录、命令行与非文件模式环境变量 / .env
+    auto wide_to_utf8 = [](std::wstring_view w) -> std::string {
+        if (w.empty()) return {};
+        const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return {};
+        std::string out(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+        return out;
     };
-    boot->previous_identity_lock = boot->read_identity_lock();
-    boot->save_identity_lock = [current_prefix](std::string_view digest) {
-        const auto raw = current_prefix + std::string(digest);
-        const std::wstring wide(raw.begin(), raw.end());
-        return SetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_IDENTITY_LOCK", digest.empty() ? nullptr : wide.c_str()) != 0;
-    };
-    // 只认明确的本地启动文件，不从当前工作目录猜测真实配置。
-    int argc = 0;
-    LPWSTR* raw_args = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!raw_args) return boot;
-    const std::unique_ptr<void, decltype(&LocalFree)> args_guard(raw_args, &LocalFree);
-    std::wstring config_path;
-    int paths = 0;
-    for (int i = 1; i < argc; ++i) {
-        const std::wstring_view arg(raw_args[i]);
-        if (arg == L"-config" || arg == L"--config") {
-            if (i + 1 >= argc) return boot;
-            config_path = raw_args[++i];
-            ++paths;
-        } else if (arg.substr(0, 8) == L"-config=") {
-            config_path = arg.substr(8);
-            ++paths;
-        } else if (arg.substr(0, 9) == L"--config=") {
-            config_path = arg.substr(9);
-            ++paths;
+    DWORD cwd_len = GetCurrentDirectoryW(0, nullptr);
+    std::string working_dir;
+    if (cwd_len > 0) {
+        std::wstring cwd_w(cwd_len, L'\0');
+        DWORD got = GetCurrentDirectoryW(cwd_len, cwd_w.data());
+        if (got > 0 && got < cwd_len) {
+            cwd_w.resize(got);
+            working_dir = wide_to_utf8(cwd_w);
         }
     }
-    if (paths != 1 || config_path.size() < 3 || config_path[1] != L':' ||
-        (config_path[2] != L'\\' && config_path[2] != L'/')) return boot;
-    HANDLE file = CreateFileW(config_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return boot;
-    const std::unique_ptr<void, decltype(&CloseHandle)> file_guard(file, &CloseHandle);
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return boot;
-    stamp.LowPart = info.ftLastWriteTime.dwLowDateTime;
-    stamp.HighPart = info.ftLastWriteTime.dwHighDateTime;
-    boot->config_modified_at = stamp.QuadPart;
-    if (boot->config_modified_at > boot->created_at) return boot;
+    int argc = 0;
+    LPWSTR* raw_args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::string> argv_utf8;
+    if (raw_args) {
+        const std::unique_ptr<void, decltype(&LocalFree)> args_guard(raw_args, &LocalFree);
+        argv_utf8.reserve(static_cast<size_t>(argc));
+        for (int i = 0; i < argc; ++i) argv_utf8.push_back(wide_to_utf8(raw_args[i]));
+    }
+    std::unordered_map<std::string, std::string> env_map;
+    static constexpr const wchar_t* kNonFileEnvKeys[] = {
+        L"HOME_JWT", L"PGSTORE_DSN", L"OBJECTSTORE_ENDPOINT", L"OBJECTSTORE_BUCKET",
+        L"OBJECTSTORE_ACCESS_KEY", L"OBJECTSTORE_SECRET_KEY", L"GITSTORE_GIT_URL"
+    };
+    for (const wchar_t* key_w : kNonFileEnvKeys) {
+        DWORD need = GetEnvironmentVariableW(key_w, nullptr, 0);
+        if (need > 1) {
+            std::wstring val_w(need, L'\0');
+            DWORD got = GetEnvironmentVariableW(key_w, val_w.data(), need);
+            if (got > 0) {
+                val_w.resize(got);
+                env_map[wide_to_utf8(key_w)] = wide_to_utf8(val_w);
+            }
+        }
+    }
+    std::string dotenv_text;
+    xctf::ScopedStringZero dotenv_guard(dotenv_text);
+    if (!working_dir.empty()) {
+        std::string sha_unused, err_unused;
+        xctf::read_stable_disk_file(working_dir + "\\.env", dotenv_text, sha_unused, err_unused);
+    }
+
+    auto located = xctf::locate_host_config(argv_utf8, working_dir, env_map, dotenv_text);
+    boot->is_non_file_mode = located.is_non_file_mode;
+    boot->non_file_mode_reason = located.non_file_mode_reason;
+    boot->working_dir = located.working_dir;
+    boot->config_path = located.config_path;
+    boot->config_dir = located.config_dir;
+    boot->config_error = located.config_error;
+    if (boot->is_non_file_mode || !boot->config_error.empty() || boot->config_path.empty()) {
+        return boot;
+    }
+
+    const std::string cfg_path = boot->config_path;
+    boot->read_disk_config = [cfg_path](std::string& out_yaml, std::string& out_sha256, std::string& out_err) {
+        return xctf::read_stable_disk_file(cfg_path, out_yaml, out_sha256, out_err);
+    };
+
     std::string text;
     xctf::ScopedStringZero text_guard(text);
-    std::string buffer(8192, '\0');
-    xctf::ScopedStringZero buffer_guard(buffer);
-    DWORD count = 0;
-    for (;;) {
-        if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr)) return boot;
-        if (!count) break;
-        text.append(buffer.data(), count);
-        SecureZeroMemory(buffer.data(), buffer.size());
+    std::string sha256;
+    std::string read_err;
+    if (!xctf::read_stable_disk_file(cfg_path, text, sha256, read_err)) {
+        boot->config_error = read_err;
+        return boot;
     }
     xctf::JsonValue config;
     xctf::ScopedJsonZero config_guard(config);
-    if (!xctf::parse_yaml_to_json(text, config)) return boot;
+    if (!xctf::parse_yaml_to_json(text, config) || !config.is_object()) {
+        boot->config_error = "invalid_yaml";
+        return boot;
+    }
     const auto* plugins = config.find("plugins");
     const auto* configs = plugins ? plugins->find("configs") : nullptr;
     const auto* node = configs ? configs->find("xingchi-turn-fold") : nullptr;
-    if (!node || !node->is_object()) return boot;
-    boot->plugin_fingerprint = xctf::plugin_node_fingerprint(*node);
+    if (node && node->is_object()) {
+        boot->plugin_fingerprint = xctf::plugin_node_fingerprint(*node);
+        boot->startup_settings_fingerprint = xctf::plugin_settings_fingerprint(*node);
+    }
     boot->startup_catalog_fingerprint = xctf::non_plugin_config_fingerprint(config);
-    boot->startup_settings_fingerprint = xctf::plugin_settings_fingerprint(*node);
-    boot->config_sha256 = xctf::sha256_hex(text);
-    boot->startup_config_unchanged = [config_path, info] {
-        HANDLE current = CreateFileW(config_path.c_str(), FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (current == INVALID_HANDLE_VALUE) return false;
-        const std::unique_ptr<void, decltype(&CloseHandle)> current_guard(current, &CloseHandle);
-        BY_HANDLE_FILE_INFORMATION observed{};
-        return GetFileInformationByHandle(current, &observed) &&
-            observed.dwVolumeSerialNumber == info.dwVolumeSerialNumber &&
-            observed.nFileIndexHigh == info.nFileIndexHigh && observed.nFileIndexLow == info.nFileIndexLow &&
-            CompareFileTime(&observed.ftCreationTime, &info.ftCreationTime) == 0 &&
-            CompareFileTime(&observed.ftLastWriteTime, &info.ftLastWriteTime) == 0 &&
-            observed.nFileSizeHigh == info.nFileSizeHigh && observed.nFileSizeLow == info.nFileSizeLow;
+    boot->config_sha256 = sha256;
+    boot->startup_config_unchanged = [cfg_path, sha256]() {
+        std::string cur_text, cur_sha, cur_err;
+        xctf::ScopedStringZero g(cur_text);
+        return xctf::read_stable_disk_file(cfg_path, cur_text, cur_sha, cur_err) && cur_sha == sha256;
     };
-    const int size = WideCharToMultiByte(CP_UTF8, 0, config_path.data(), static_cast<int>(config_path.size()), nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return boot;
-    boot->config_path.resize(static_cast<size_t>(size));
-    WideCharToMultiByte(CP_UTF8, 0, config_path.data(), static_cast<int>(config_path.size()), boot->config_path.data(), size, nullptr, nullptr);
     return boot;
 }
 

@@ -3,8 +3,8 @@
   "plugins": [
     {
       "id": "xingchi-turn-fold",
-      "name": "Xingchi Turn Fold",
-      "description": "对话历史折叠插件：通过 CPA「历史折叠」面板按实际供应商与显式勾选模型配置规则，支持 Claude Messages、OpenAI Chat Completions 与 OpenAI Responses/Codex 三大协议；默认 95 轮触发、留 40 轮（步长 55），原文无损折叠并保持缓存前缀稳定。",
+      "name": "破除百限",
+      "description": "零配置即用的对话历史折叠插件：触限 400 自动收录站点与模型，独立持久化至 xingchi-turn-fold-data/state.json，支持 Claude Messages、OpenAI Chat Completions 与 OpenAI Responses/Codex 三大协议；默认 95 轮触发、留 40 轮（步长 55），原文无损折叠并保持缓存前缀稳定。",
       "author": "970196899",
       "repository": "https://github.com/970196899/cpa-plugin-turn-fold",
       "homepage": "https://github.com/970196899/cpa-plugin-turn-fold",
