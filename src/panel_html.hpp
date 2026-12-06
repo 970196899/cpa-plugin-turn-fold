@@ -11,7 +11,7 @@ inline constexpr char kPanelHtml[] = R"XCTFPANEL(<!doctype html>
 <section id="auth"><label class="field">CPA 管理口令<input id="management-key" type="password" autocomplete="off" spellcheck="false" placeholder="输入当前站点的 CPA 管理口令"></label><button id="connect" class="primary">验证并记忆口令</button><span id="login-state" class="login-state">正在检查浏览器隔离存储...</span><p class="muted">首次手填验证通过后仅保存在本插件当前站点的隔离存储中，不读取也不影响 CPA 主面板登录态。</p></section>
 <div id="message" class="message" role="status" aria-live="polite"></div>
 <div id="recover-bar" class="recover-bar" hidden><span id="recover-text"></span><button id="btn-save-memory" class="primary">确认保存至磁盘</button><button id="btn-reload-disk">刷新采用磁盘最新状态</button></div>
-<section><h2>已配置折叠的供应商</h2><p id="directory-note"></p><div class="table-wrap"><table><thead><tr><th>供应商</th><th>已选模型</th><th>启用 / 运行状态</th><th>操作</th></tr></thead><tbody id="rules"></tbody></table></div><div id="empty">验证口令后查看已配置站点。</div><p class="maintenance">修改供应商、模型或别名前，请先停用对应站点规则。无法证实的热变更或删除未确认将保持暂停直至受控重启。</p></section>
+<section><h2>已配置折叠的供应商</h2><p id="directory-note"></p><div class="table-wrap"><table><thead><tr><th>供应商</th><th>已选模型</th><th>启用 / 运行状态</th><th>操作</th></tr></thead><tbody id="rules"></tbody></table></div><div id="empty">验证口令后查看已配置站点。</div></section>
 <section><h2>折叠触发设置</h2><div class="params"><label class="field">触发轮数<input id="trigger-turns" type="number" min="2" step="1" value="95" disabled></label><label class="field">保留轮数<input id="keep-turns" type="number" min="1" step="1" value="40" disabled></label><button id="save-params" class="primary" disabled>保存参数</button><label class="enabled-row"><input id="auto-enroll-toggle" type="checkbox" checked disabled>触发自动收录（触限 400 自动加入并启用）</label></div><p class="muted">默认 95 轮触发、保留 40 轮。关闭自动收录仅停止自动改规则，不影响已有启用站点。</p></section>
 <section><div class="section-head"><h2>触发记录（最近 50 条）</h2><button id="clear-records" disabled>清空记录</button></div><div class="table-wrap"><table><thead><tr><th>站点 / 模型</th><th>入口</th><th>处理状态</th><th>次数</th></tr></thead><tbody id="records"></tbody></table></div><div id="records-empty">暂无触发记录。</div></section>
 <dialog id="rule-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title">添加生效站点</h2><label class="field">供应商<select id="provider-select"></select></label><p class="muted">模型多选（实际名称与配置别名）</p><div id="model-options"></div><label class="enabled-row"><input id="rule-enabled" type="checkbox" checked>启用此站点折叠</label><p id="dialog-message" role="alert"></p><div class="dialog-actions"><button id="cancel-rule">取消</button><button id="save-rule" class="primary">保存</button></div></dialog>
@@ -412,16 +412,23 @@ function renderModelOptions(){
   const prov=(state&&state.providers||[]).find(p=>p.provider_key===pkey);
   const chosen=new Set(editing&&editing.provider_key===pkey&&Array.isArray(editing.models)?editing.models:[]);
   const models=prov&&Array.isArray(prov.models)?prov.models:[];
-  for(const m of models){
-    const name=typeof m==='string'?m:m.name;
+  const shown=new Set();
+  const append=(name,aliases)=>{
+    if(shown.has(name))return;
+    shown.add(name);
     const lbl=document.createElement('label');
     const cb=document.createElement('input');cb.type='checkbox';cb.value=name;cb.checked=chosen.has(name);
     lbl.appendChild(cb);
     const sp=document.createElement('span');sp.textContent=name;
-    if(m.aliases&&m.aliases.length){const sm=document.createElement('small');sm.textContent='别名: '+m.aliases.join(', ');sp.appendChild(sm);}
-    lbl.appendChild(sp);
-    box.appendChild(lbl);
+    if(aliases&&aliases.length){const sm=document.createElement('small');sm.textContent='别名: '+aliases.join(', ');sp.appendChild(sm);}
+    lbl.appendChild(sp);box.appendChild(lbl);
+  };
+  for(const m of models){
+    const name=typeof m==='string'?m:m.name;
+    append(name,m.aliases||[]);
   }
+  if(editing&&editing.provider_key===pkey&&Array.isArray(editing.fallback_models))
+    for(const name of editing.fallback_models)append(name,[]);
 }
 
 async function saveDialog(){

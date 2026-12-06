@@ -2486,15 +2486,7 @@ void clear_sensitive_json(JsonValue& value) noexcept {
     }
 }
 
-bool parse_yaml_to_json(std::string_view yaml, JsonValue& out, std::string* err) {
-    clear_sensitive_json(out);
-    if (err) err->clear();
-    YamlNode root;
-    std::string error;
-    if (!parse_yaml_document(yaml, root, error)) {
-        if (err) *err = error.empty() ? "invalid YAML mapping" : error;
-        return false;
-    }
+static void yaml_node_to_json(const YamlNode& root, JsonValue& out) {
     JsonValue candidate;
     ScopedJsonZero guard(candidate);
     struct Copy { const YamlNode* from; JsonValue* to; };
@@ -2534,18 +2526,23 @@ bool parse_yaml_to_json(std::string_view yaml, JsonValue& out, std::string* err)
         }
     }
     out = std::move(candidate);
-    return true;
 }
 
-bool extract_provider_catalog(std::string_view config_yaml, ProviderCatalog& out_catalog, std::string* err) {
-    out_catalog = {};
+bool parse_yaml_to_json(std::string_view yaml, JsonValue& out, std::string* err) {
+    clear_sensitive_json(out);
     if (err) err->clear();
     YamlNode root;
     std::string error;
-    if (!parse_yaml_document(config_yaml, root, error)) {
-        if (err) *err = error.empty() ? "invalid configuration YAML" : error;
+    if (!parse_yaml_document(yaml, root, error)) {
+        if (err) *err = error.empty() ? "invalid YAML mapping" : error;
         return false;
     }
+    yaml_node_to_json(root, out);
+    return true;
+}
+
+static bool catalog_from_yaml_node(const YamlNode& root, ProviderCatalog& out_catalog, std::string* err) {
+    std::string error;
     const auto* api_keys = root.find("api-keys");
     if (api_keys && api_keys->kind != YamlNode::Kind::Null &&
         api_keys->kind != YamlNode::Kind::Map && api_keys->kind != YamlNode::Kind::Seq) {
@@ -2589,6 +2586,33 @@ bool extract_provider_catalog(std::string_view config_yaml, ProviderCatalog& out
         }
     }
     out_catalog = std::move(candidate);
+    return true;
+}
+
+bool extract_provider_catalog(std::string_view yaml, ProviderCatalog& catalog, std::string* err) {
+    catalog = {};
+    if (err) err->clear();
+    YamlNode root;
+    std::string error;
+    if (!parse_yaml_document(yaml, root, error)) {
+        if (err) *err = error.empty() ? "invalid configuration YAML" : error;
+        return false;
+    }
+    return catalog_from_yaml_node(root, catalog, err);
+}
+
+bool parse_catalog_document(std::string_view yaml, JsonValue& doc, ProviderCatalog& catalog, std::string* err) {
+    clear_sensitive_json(doc);
+    catalog = {};
+    if (err) err->clear();
+    YamlNode root;
+    std::string error;
+    if (!parse_yaml_document(yaml, root, error)) {
+        if (err) *err = "invalid_yaml";
+        return false;
+    }
+    if (!catalog_from_yaml_node(root, catalog, err)) return false;
+    yaml_node_to_json(root, doc);
     return true;
 }
 

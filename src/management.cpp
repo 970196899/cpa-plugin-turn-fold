@@ -105,6 +105,53 @@ bool runtime_catalog_matches(const ProviderCatalog& catalog, const JsonValue& re
     return true;
 }
 
+CatalogReadiness reconcile_runtime_catalog(const ProviderCatalog& catalog,
+    const std::unordered_set<std::string>& previous_ready, const JsonValue& response) {
+    CatalogReadiness readiness;
+    const auto* ok = response.find("ok");
+    const auto* result = response.find("result");
+    const auto* rows = result ? result->find("credentials") : nullptr;
+    if (!ok || !ok->is_bool() || !ok->as_bool() || !rows || !rows->is_array()) return readiness;
+    readiness.valid = true;
+    std::unordered_map<std::string, const JsonValue*> by_id;
+    for (const auto& row : rows->as_array()) {
+        const auto* id = row.find("id");
+        if (!id || !id->is_string() || id->as_string().empty()) continue;
+        const auto [entry, inserted] = by_id.try_emplace(id->as_string(), row.find("models"));
+        if (!inserted) entry->second = nullptr;
+    }
+    for (const auto& provider : catalog.providers) {
+        if (provider.ambiguous) continue;
+        for (const auto& key : provider.credentials) {
+            const auto owners = catalog.by_auth_id.find(key.auth_id);
+            if (owners == catalog.by_auth_id.end() || owners->second.size() != 1) continue;
+            const auto found = by_id.find(key.auth_id);
+            const auto* models = found == by_id.end() ? nullptr : found->second;
+            bool ready = models && models->is_array();
+            std::unordered_set<std::string> registered;
+            if (ready) {
+                for (const auto& model : models->as_array()) {
+                    if (!model.is_string()) { ready = false; break; }
+                    registered.insert(go_to_lower_utf8(go_trim_space(model.as_string())));
+                }
+            }
+            if (ready && !previous_ready.count(key.auth_id)) {
+                const auto prefix = go_to_lower_utf8(key.prefix);
+                for (const auto& model : key.routing_models) {
+                    if (model_is_excluded(key, model)) continue;
+                    const auto exposed = go_to_lower_utf8(go_trim_space(model.alias.empty() ? model.name : model.alias));
+                    if (!registered.count(exposed) && (prefix.empty() || !registered.count(prefix + "/" + exposed))) {
+                        ready = false;
+                        break;
+                    }
+                }
+            }
+            (ready ? readiness.ready_auth_ids : readiness.pending_auth_ids).insert(key.auth_id);
+        }
+    }
+    return readiness;
+}
+
 bool is_closed_static_provider_type(std::string_view provider_type) {
     return provider_type == "gemini" ||
            provider_type == "interactions" ||
@@ -440,6 +487,50 @@ std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const P
     cfg.refresh_interval_seconds = state.refresh_interval_seconds;
     cfg.rules = state.rules;
     return build_runtime_match_snapshot(cfg, catalog);
+}
+
+std::shared_ptr<const RuntimeMatchSnapshot> build_zero_config_snapshot(
+    const PersistedState& state, const ProviderCatalog& catalog,
+    const std::unordered_set<std::string>* ready_auth_ids) {
+    auto snapshot = std::make_shared<RuntimeMatchSnapshot>();
+    snapshot->request.trigger_turns = state.trigger_turns;
+    snapshot->request.keep_turns = state.keep_turns;
+    snapshot->request.target_auth_ids.clear();
+    snapshot->ready = true;
+    for (const auto& provider : catalog.providers) {
+        if (provider.ambiguous) continue;
+        for (const auto& credential : provider.credentials) {
+            const auto owners = catalog.by_auth_id.find(credential.auth_id);
+            if (credential.auth_id.empty() || owners == catalog.by_auth_id.end() || owners->second.size() != 1 ||
+                (ready_auth_ids && !ready_auth_ids->count(credential.auth_id))) continue;
+            snapshot->credentials[credential.auth_id].credential = credential;
+        }
+    }
+    for (const auto& rule : state.rules) {
+        if (!rule.enabled || rule.manually_disabled || rule.pending_provider || rule.provider_key.empty()) continue;
+        const auto provider_it = catalog.by_key.find(rule.provider_key);
+        if (provider_it == catalog.by_key.end()) continue;
+        const auto& provider = catalog.providers[provider_it->second];
+        if (provider.ambiguous) continue;
+        const std::unordered_set<std::string> allowed(rule.allowed_auth_ids.begin(), rule.allowed_auth_ids.end());
+        for (const auto& credential : provider.credentials) {
+            if (!allowed.empty() && !allowed.count(credential.auth_id)) continue;
+            const auto match_it = snapshot->credentials.find(credential.auth_id);
+            if (match_it == snapshot->credentials.end()) continue;
+            auto& match = match_it->second;
+            for (const auto& model : rule.models) {
+                const auto fallback = std::find_if(rule.fallback_models.begin(), rule.fallback_models.end(),
+                    [&](const std::string& value) { return same_model(value, model); });
+                if (fallback != rule.fallback_models.end())
+                    match.fallback_models.insert(go_to_lower_utf8(go_trim_space(*fallback)));
+                const auto configured = std::find_if(credential.routing_models.begin(), credential.routing_models.end(),
+                    [&](const OrderedModel& value) { return same_model(value.name, model) && !model_is_excluded(credential, value); });
+                if (configured != credential.routing_models.end())
+                    match.selected_models.insert(go_to_lower_utf8(go_trim_space(configured->name)));
+            }
+        }
+    }
+    return snapshot;
 }
 
 PersistedState migrate_legacy_config_to_state(const PluginConfig& legacy,
@@ -824,6 +915,104 @@ std::string plugin_settings_fingerprint(const JsonValue& node) {
     return plugin_node_fingerprint(settings);
 }
 
+bool execution_model_allowed(const ProviderCredential& credential, std::string_view routed,
+                             std::string_view executed) {
+    const std::string actual = go_to_lower_utf8(go_trim_space(executed));
+    if (actual.empty()) return false;
+    std::string route = go_trim_space(routed);
+    const std::string prefix = credential.prefix + "/";
+    if (!credential.prefix.empty() && starts_with(route, prefix)) route.erase(0, prefix.size());
+    const auto route_suffix = suffix(route);
+    const std::string route_base = go_to_lower_utf8(go_trim_space(route_suffix.present ? route_suffix.model : route));
+    const auto actual_suffix = suffix(go_trim_space(executed));
+    const std::string actual_base = go_to_lower_utf8(go_trim_space(actual_suffix.present ? actual_suffix.model : executed));
+    if (actual_base.empty()) return false;
+
+    if (model_is_excluded(credential, {actual, go_to_lower_utf8(route)}) ||
+        model_is_excluded(credential, {actual_base, route_base})) return false;
+    const auto uses_route = [&](const OrderedModel& model) {
+        const auto alias = go_to_lower_utf8(go_trim_space(model.alias.empty() ? model.name : model.alias));
+        const auto parsed = suffix(alias);
+        return alias == go_to_lower_utf8(route) || parsed.model == route_base;
+    };
+    const bool known_route = std::any_of(credential.routing_models.begin(), credential.routing_models.end(), uses_route);
+    for (const auto& model : credential.routing_models) {
+        const auto name = go_to_lower_utf8(go_trim_space(model.name));
+        const bool candidate = name == actual || (actual_suffix.present && name == actual_base);
+        if (candidate && model_is_excluded(credential, {model.name, {}})) return false;
+        if ((uses_route(model) || (candidate && !known_route)) && model_is_excluded(credential, model)) return false;
+    }
+    return true;
+}
+
+bool matches_execution_model(const RuntimeCredentialMatch& match, std::string_view routed,
+                             std::string_view executed) {
+    if (!execution_model_allowed(match.credential, routed, executed)) return false;
+    const auto actual = go_to_lower_utf8(go_trim_space(executed));
+    const auto actual_suffix = suffix(go_trim_space(executed));
+    const auto base = go_to_lower_utf8(go_trim_space(actual_suffix.present ? actual_suffix.model : executed));
+    std::unordered_set<std::string> exact_names;
+    std::unordered_set<std::string> base_names;
+    for (const auto& model : match.credential.routing_models) {
+        const auto name = go_to_lower_utf8(go_trim_space(model.name));
+        const auto model_suffix = suffix(go_trim_space(model.name));
+        const auto model_base = go_to_lower_utf8(go_trim_space(model_suffix.present ? model_suffix.model : model.name));
+        if (name == actual) exact_names.insert(name);
+        // 后缀兼容只把实际模型映射到不带字面后缀的配置项；带后缀配置项必须走精确匹配。
+        if (!model_suffix.present && model_base == base) base_names.insert(name);
+    }
+    const auto selected = [&](const std::unordered_set<std::string>& names) {
+        return std::any_of(names.begin(), names.end(), [&](const auto& name) { return match.selected_models.count(name) != 0; });
+    };
+    if (!exact_names.empty()) {
+        // 同一执行串也可能来自基础名附加思考后缀；仅选其中一种解释时不能扩大折叠。
+        return selected(exact_names) && (!actual_suffix.present || base_names.empty() || selected(base_names));
+    }
+    if (!base_names.empty()) return base_names.size() == 1 && selected(base_names);
+    std::unordered_set<std::string> fallback_bases;
+    for (const auto& fallback : match.fallback_models) {
+        const auto normalized = go_to_lower_utf8(go_trim_space(fallback));
+        const auto fallback_suffix = suffix(go_trim_space(fallback));
+        const auto fallback_base = go_to_lower_utf8(go_trim_space(fallback_suffix.present ? fallback_suffix.model : fallback));
+        if (normalized == actual || fallback_base == base) fallback_bases.insert(fallback_base);
+    }
+    return fallback_bases.size() == 1;
+}
+
+bool resolve_enrollment_model(const ProviderCredential& credential, std::string_view routed,
+                              std::string_view executed, std::string& stored_name, bool& is_fallback) {
+    stored_name.clear();
+    is_fallback = false;
+    if (!execution_model_allowed(credential, routed, executed)) return false;
+    const auto actual = go_to_lower_utf8(go_trim_space(executed));
+    const auto actual_suffix = suffix(go_trim_space(executed));
+    const auto base = go_to_lower_utf8(go_trim_space(actual_suffix.present ? actual_suffix.model : executed));
+    if (actual.empty() || base.empty()) return false;
+    std::unordered_set<std::string> exact;
+    std::unordered_set<std::string> bases;
+    std::string exact_name, base_name;
+    for (const auto& model : credential.routing_models) {
+        const auto name = go_to_lower_utf8(go_trim_space(model.name));
+        const auto model_suffix = suffix(go_trim_space(model.name));
+        const auto model_base = go_to_lower_utf8(go_trim_space(model_suffix.present ? model_suffix.model : model.name));
+        if (name == actual) { exact.insert(name); exact_name = model.name; }
+        if (!model_suffix.present && model_base == base) { bases.insert(name); base_name = model.name; }
+    }
+    if (!exact.empty()) {
+        if (exact.size() != 1) return false;
+        stored_name = std::move(exact_name);
+        return true;
+    }
+    if (!bases.empty()) {
+        if (bases.size() != 1) return false;
+        stored_name = std::move(base_name);
+        return true;
+    }
+    stored_name = actual_suffix.present ? go_trim_space(actual_suffix.model) : go_trim_space(executed);
+    is_fallback = !stored_name.empty();
+    return is_fallback;
+}
+
 bool provider_model_available(const ProviderEntry& provider, std::string_view model) {
     if (provider.ambiguous) return false;
     for (const auto& key : provider.credentials) for (const auto& candidate : key.routing_models) {
@@ -925,6 +1114,7 @@ JsonValue management_state(const PluginConfig& config, const ProviderCatalog& ca
         row.set("provider_name", JsonValue::make_string(rule.provider_name));
         row.set("base_url", JsonValue::make_string(display_base_url(rule.base_url)));
         row.set("models", string_array(rule.models));
+        row.set("fallback_models", string_array(rule.fallback_models));
         row.set("enabled", JsonValue::make_bool(rule.enabled));
         row.set("pending_provider", JsonValue::make_bool(rule.pending_provider));
         row.set("legacy_auth_ids", string_array(rule.legacy_auth_ids));
@@ -933,7 +1123,9 @@ JsonValue management_state(const PluginConfig& config, const ProviderCatalog& ca
         JsonValue invalid = JsonValue::make_array();
         size_t valid_models = 0;
         for (const auto& model : rule.models) {
-            if (provider && provider_model_available(*provider, model)) ++valid_models;
+            const bool fallback = std::any_of(rule.fallback_models.begin(), rule.fallback_models.end(),
+                [&](const std::string& item) { return same_model(item, model); });
+            if (fallback || (provider && provider_model_available(*provider, model))) ++valid_models;
             else invalid.as_array().push_back(JsonValue::make_string(model));
         }
         const char* status = "active";

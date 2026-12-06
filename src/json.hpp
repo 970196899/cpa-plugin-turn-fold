@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -75,6 +76,12 @@ struct JsonValue {
     JsonValue* find(std::string_view key);
     void set(std::string key, JsonValue val);
 };
+
+enum class JsonTokenKind { ObjectStart, ObjectEnd, ArrayStart, ArrayEnd, Key, String, Scalar };
+using JsonTokenVisitor = std::function<bool(JsonTokenKind, std::string_view)>;
+// 键和值以含原始引号的切片传递；返回 false 可拒绝输入。
+bool walk_json_tokens(std::string_view input, const JsonTokenVisitor& visit);
+bool decode_json_string_token(std::string_view token, std::string& out);
 
 bool json_parse(std::string_view input, JsonValue& out, std::string* err = nullptr);
 std::string json_stringify(const JsonValue& v);

@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -44,6 +45,7 @@ struct HostBootContext {
     std::function<std::string()> read_identity_lock;
     std::function<bool()> startup_config_unchanged;
     std::function<bool(std::string& out_yaml, std::string& out_sha256, std::string& out_err)> read_disk_config;
+    std::function<ConfigReadOutcome(const ConfigFileStamp*, ConfigFileStamp&, std::string&, std::string&, std::string&)> read_config_file;
 };
 
 bool startup_evidence_matches(const HostBootContext& boot,
@@ -114,15 +116,16 @@ private:
                                          const std::unordered_map<std::string, HandoverPendingEntry>& pending_map,
                                          std::string& out_err);
     void rebuild_active_snapshot_locked();
-    void init_zero_config_session(const PluginConfig& parsed,
-                                  std::string_view lifecycle_fp,
-                                  uint64_t expected_catalog_epoch);
-    bool apply_catalog_yaml(std::string_view raw_yaml,
-                            std::string_view sha256,
-                            bool require_fingerprint_match,
-                            std::string& out_err,
-                            uint64_t expected_catalog_epoch);
-    void run_local_catalog_refresh();
+    // 换库与状态初始化由调用方持配置、状态操作锁；不在此处读取宿主配置或发 RPC。
+    void init_zero_config_session(const PluginConfig& parsed, const ProviderCatalog* startup_catalog);
+    enum class LocalRefreshReason { Periodic, UnknownCredential, Manual, Lifecycle };
+    uint64_t enqueue_local_refresh_locked(LocalRefreshReason reason);
+    bool run_local_catalog_refresh(LocalRefreshReason reason, uint64_t lifecycle_sequence) noexcept;
+    bool verify_local_catalog(const ProviderCatalog& catalog, CatalogReadiness& readiness, std::string& error);
+    void maybe_queue_unknown_credential_locked(const std::string& auth_id, int64_t now);
+    bool publish_local_catalog(ProviderCatalog catalog, CatalogReadiness readiness, std::string sha,
+                               uint64_t expected_catalog_epoch, bool force_epoch, bool browser_fallback = false);
+    void pause_local_catalog_locked(std::string message, bool browser_fallback);
     JsonValue zero_config_panel_state() const;
     int handle_zero_config_management(const std::string& method,
                                       const std::string& path,
@@ -147,6 +150,8 @@ private:
         std::string provider_key;
         std::string provider_type;
         std::string resolved_model;
+        bool resolved_model_is_fallback = false;
+        bool credential_in_scope = false;
         bool multi_auth_or_model_retry = false;
         int observed_turns = -1;
         bool has_emitted_stream_chunk = false;
@@ -167,6 +172,21 @@ private:
     uint64_t observed_disk_version_ = 0;
     bool has_observed_disk_version_ = false;
     uint64_t catalog_epoch_ = 1;
+    std::unordered_set<std::string> ready_auth_ids_, pending_auth_ids_;
+    PluginConfig local_config_; // 不持有管理口令。
+    LocalRefreshReason pending_local_reason_ = LocalRefreshReason::Periodic;
+    uint64_t local_refresh_requested_ = 0, local_refresh_completed_ = 0;
+    uint64_t applied_local_lifecycle_ = 0;
+    bool local_worker_stopped_ = false;
+    struct LocalRetry { int attempts; int64_t due; };
+    std::unordered_map<std::string, LocalRetry> local_retries_;
+    std::optional<int64_t> next_unknown_refresh_;
+    struct LocalDiskCache {
+        ConfigFileStamp stamp;
+        ProviderCatalog catalog;
+        std::string plugin_fingerprint, sha;
+    };
+    std::optional<LocalDiskCache> local_disk_cache_; // 仅后台刷新线程访问。
     uint64_t entry_seq_counter_ = 0;
     bool state_loaded_ = false;
     bool state_corrupt_ = false;

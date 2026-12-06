@@ -213,6 +213,7 @@ JsonValue fold_rule_to_json(const FoldRule& r) {
     obj.set("manually_disabled", JsonValue::make_bool(r.manually_disabled));
     obj.set("legacy_auth_ids", make_string_array(r.legacy_auth_ids));
     obj.set("allowed_auth_ids", make_string_array(r.allowed_auth_ids));
+    obj.set("fallback_models", make_string_array(r.fallback_models));
     return obj;
 }
 
@@ -832,33 +833,45 @@ StateWriteOutcome save_state_cas(
     return StateWriteOutcome::Ok;
 }
 
-bool read_stable_disk_file(std::string_view path,
-                           std::string& out_text,
-                           std::string& out_sha256,
-                           std::string& out_err) {
+ConfigReadOutcome read_config_file(std::string_view path, const ConfigFileStamp* cached,
+    ConfigFileStamp& stamp, std::string& out_text, std::string& out_sha256, std::string& out_err) {
+    using Outcome = ConfigReadOutcome;
+    secure_zero(out_text.data(), out_text.size());
     out_text.clear();
     out_sha256.clear();
     out_err.clear();
     std::wstring wpath = utf8_to_wide(path);
     if (wpath.empty()) {
         out_err = "missing_config_file";
-        return false;
+        return Outcome::Failed;
     }
-    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         out_err = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
                       ? "missing_config_file"
                       : ("config_open_failed:" + std::to_string(e));
-        return false;
+        return Outcome::Failed;
     }
     const std::unique_ptr<void, decltype(&CloseHandle)> guard(h, &CloseHandle);
-    BY_HANDLE_FILE_INFORMATION before{};
-    if (!GetFileInformationByHandle(h, &before) || (before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        out_err = "config_is_directory";
-        return false;
+    const auto get_stamp = [](HANDLE file, ConfigFileStamp& value) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        const auto u64 = [](DWORD high, DWORD low) { return (uint64_t{high} << 32) | low; };
+        value = {u64(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+                 u64(info.nFileSizeHigh, info.nFileSizeLow), info.dwVolumeSerialNumber,
+                 u64(info.nFileIndexHigh, info.nFileIndexLow)};
+        return true;
+    };
+    ConfigFileStamp before;
+    if (!get_stamp(h, before)) {
+        out_err = "config_metadata_failed";
+        return Outcome::Failed;
+    }
+    if (cached && before == *cached) {
+        stamp = before;
+        return Outcome::Unchanged;
     }
     std::string text;
     ScopedStringZero text_guard(text);
@@ -868,26 +881,34 @@ bool read_stable_disk_file(std::string_view path,
     for (;;) {
         if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &count, nullptr)) {
             out_err = "config_read_failed:" + std::to_string(GetLastError());
-            return false;
+            return Outcome::Failed;
         }
         if (count == 0) break;
         text.append(buf.data(), count);
         SecureZeroMemory(buf.data(), buf.size());
     }
-    BY_HANDLE_FILE_INFORMATION after{};
-    if (!GetFileInformationByHandle(h, &after) ||
-        after.dwVolumeSerialNumber != before.dwVolumeSerialNumber ||
-        after.nFileIndexHigh != before.nFileIndexHigh ||
-        after.nFileIndexLow != before.nFileIndexLow ||
-        after.nFileSizeHigh != before.nFileSizeHigh ||
-        after.nFileSizeLow != before.nFileSizeLow ||
-        CompareFileTime(&after.ftLastWriteTime, &before.ftLastWriteTime) != 0) {
+    ConfigFileStamp after, current;
+    const HANDLE named = CreateFileW(wpath.c_str(), FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (named == INVALID_HANDLE_VALUE) {
         out_err = "config_changed_during_read";
-        return false;
+        return Outcome::Failed;
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> named_guard(named, &CloseHandle);
+    if (!get_stamp(h, after) || !get_stamp(named, current) || !(before == after) || !(after == current) ||
+        after.size != text.size()) {
+        out_err = "config_changed_during_read";
+        return Outcome::Failed;
     }
     out_sha256 = sha256_hex(text);
     out_text = std::move(text);
-    return true;
+    stamp = after;
+    return Outcome::Read;
+}
+
+bool read_stable_disk_file(std::string_view path, std::string& text, std::string& sha, std::string& error) {
+    ConfigFileStamp stamp;
+    return read_config_file(path, nullptr, stamp, text, sha, error) == ConfigReadOutcome::Read;
 }
 
 namespace {

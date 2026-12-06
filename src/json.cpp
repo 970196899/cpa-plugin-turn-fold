@@ -320,7 +320,7 @@ bool parse_hex4(std::string_view input, size_t& pos, uint16_t& out) {
     return true;
 }
 
-bool parse_string(std::string_view input, size_t& pos, std::string& out, std::string* err) {
+bool read_string(std::string_view input, size_t& pos, std::string* out, std::string* err) {
     auto fail = [&](const char* msg) {
         if (err) *err = msg;
         return false;
@@ -329,7 +329,8 @@ bool parse_string(std::string_view input, size_t& pos, std::string& out, std::st
         return fail("expected '\"'");
     }
     ++pos;
-    out.clear();
+    if (out) out->clear();
+    const auto append = [out](char c) { if (out) out->push_back(c); };
     while (pos < input.size()) {
         unsigned char c = static_cast<unsigned char>(input[pos++]);
         if (c == '"') {
@@ -339,7 +340,7 @@ bool parse_string(std::string_view input, size_t& pos, std::string& out, std::st
             return fail("unescaped control character in string");
         }
         if (c != '\\') {
-            out.push_back(static_cast<char>(c));
+            append(static_cast<char>(c));
             continue;
         }
         if (pos >= input.size()) {
@@ -347,14 +348,14 @@ bool parse_string(std::string_view input, size_t& pos, std::string& out, std::st
         }
         char esc = input[pos++];
         switch (esc) {
-            case '"': out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            case '/': out.push_back('/'); break;
-            case 'b': out.push_back('\b'); break;
-            case 'f': out.push_back('\f'); break;
-            case 'n': out.push_back('\n'); break;
-            case 'r': out.push_back('\r'); break;
-            case 't': out.push_back('\t'); break;
+            case '"': append('"'); break;
+            case '\\': append('\\'); break;
+            case '/': append('/'); break;
+            case 'b': append('\b'); break;
+            case 'f': append('\f'); break;
+            case 'n': append('\n'); break;
+            case 'r': append('\r'); break;
+            case 't': append('\t'); break;
             case 'u': {
                 uint16_t u1 = 0;
                 if (!parse_hex4(input, pos, u1)) {
@@ -371,11 +372,11 @@ bool parse_string(std::string_view input, size_t& pos, std::string& out, std::st
                     }
                     uint32_t cp = 0x10000 + ((static_cast<uint32_t>(u1 - 0xD800) << 10) |
                                              static_cast<uint32_t>(u2 - 0xDC00));
-                    append_utf8(out, cp);
+                    if (out) append_utf8(*out, cp);
                 } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
                     return fail("lone low surrogate");
                 } else {
-                    append_utf8(out, u1);
+                    if (out) append_utf8(*out, u1);
                 }
                 break;
             }
@@ -386,7 +387,11 @@ bool parse_string(std::string_view input, size_t& pos, std::string& out, std::st
     return fail("unterminated string");
 }
 
-bool parse_number(std::string_view input, size_t& pos, std::string& raw, std::string* err) {
+bool parse_string(std::string_view input, size_t& pos, std::string& out, std::string* err) {
+    return read_string(input, pos, &out, err);
+}
+
+bool read_number(std::string_view input, size_t& pos, std::string* raw, std::string* err) {
     auto fail = [&](const char* msg) {
         if (err) *err = msg;
         return false;
@@ -434,8 +439,12 @@ bool parse_number(std::string_view input, size_t& pos, std::string& raw, std::st
         }
     }
 
-    raw.assign(input.substr(start, pos - start));
+    if (raw) raw->assign(input.substr(start, pos - start));
     return true;
+}
+
+bool parse_number(std::string_view input, size_t& pos, std::string& raw, std::string* err) {
+    return read_number(input, pos, &raw, err);
 }
 
 void write_escaped_string(std::string_view s, std::string& out) {
@@ -464,6 +473,81 @@ void write_escaped_string(std::string_view s, std::string& out) {
 }
 
 } // namespace
+
+bool decode_json_string_token(std::string_view token, std::string& out) {
+    size_t pos = 0;
+    return parse_string(token, pos, out, nullptr) && pos == token.size();
+}
+
+bool walk_json_tokens(std::string_view input, const JsonTokenVisitor& visit) {
+    using K = JsonTokenKind;
+    size_t pos = 0;
+    const auto skip_ws = [&] { while (pos < input.size() && is_ws(input[pos])) ++pos; };
+    const auto peek = [&] { return pos < input.size() ? input[pos] : '\0'; };
+    const auto emit_string = [&](K kind) {
+        const auto begin = pos;
+        return read_string(input, pos, nullptr, nullptr) && visit(kind, input.substr(begin, pos - begin));
+    };
+    const auto emit_key = [&] {
+        if (!emit_string(K::Key)) return false;
+        skip_ws();
+        if (peek() != ':') return false;
+        ++pos;
+        return true;
+    };
+    std::vector<char> closing;
+    bool value = true;
+    for (;;) {
+        skip_ws();
+        if (value) {
+            const char c = peek();
+            if (c == '{' || c == '[') {
+                const bool object = c == '{';
+                const char end = object ? '}' : ']';
+                if (!visit(object ? K::ObjectStart : K::ArrayStart, {})) return false;
+                ++pos;
+                skip_ws();
+                if (peek() == end) {
+                    ++pos;
+                    if (!visit(object ? K::ObjectEnd : K::ArrayEnd, {})) return false;
+                } else {
+                    closing.push_back(end);
+                    if (object && !emit_key()) return false;
+                    continue;
+                }
+            } else if (c == '"') {
+                if (!emit_string(K::String)) return false;
+            } else {
+                const auto begin = pos;
+                if (c == '-' || (c >= '0' && c <= '9')) {
+                    if (!read_number(input, pos, nullptr, nullptr)) return false;
+                } else {
+                    const std::string_view literal = c == 't' ? "true" : c == 'f' ? "false" : c == 'n' ? "null" : "";
+                    if (literal.empty() || input.substr(pos, literal.size()) != literal) return false;
+                    pos += literal.size();
+                }
+                if (!visit(K::Scalar, input.substr(begin, pos - begin))) return false;
+            }
+            value = false;
+        } else {
+            if (closing.empty()) return pos == input.size();
+            const char end = closing.back();
+            const bool object = end == '}';
+            if (peek() == end) {
+                ++pos;
+                closing.pop_back();
+                if (!visit(object ? K::ObjectEnd : K::ArrayEnd, {})) return false;
+            } else if (peek() == ',') {
+                ++pos;
+                skip_ws();
+                if (object && !emit_key()) return false;
+                value = true;
+            } else {
+                return false;
+            }
+        }
+    }
+}
 
 bool json_parse(std::string_view input, JsonValue& out, std::string* err) {
     out.clear_iterative();

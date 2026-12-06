@@ -1,4 +1,4 @@
-# 破除百限 (`xingchi-turn-fold` v0.4.0)
+# 破除百限 (`xingchi-turn-fold` v0.5.0)
 
 CLIProxyAPI 8.1.15 的零配置对话历史折叠插件（保留原插件 ID `xingchi-turn-fold` 与商店源以支持平滑升级）。长对话达到触发轮数时，将早期历史按原有算法折叠为文本，保留尾部消息、系统提示和工具结果，并在未配置站点触发轮数限制 `400` 时自动收录并开启折叠。
 
@@ -25,7 +25,8 @@ plugins:
 ## 触发自动收录与维护流程
 
 - **正向自动收录范围**：仅对普通 `POST` 非 WebSocket 对话生成入口（`/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/backend-api/codex/responses`）且命中封闭静态无刷新凭据家族（`gemini`、`interactions`、`claude`、`codex`、`xai`、`openai-compatibility`、`vertex`），在非取消失败 `400`、未出流分块、单次可见选路且错误文本命中轮数限制特征时自动收录并启用（不改用户阈值；人工停用恒优先）。计数/压缩/WebSocket/已出流/OAuth/多凭据重试一律只记不收；达阈值通用 `400` 记「疑似轮数限制，未自动开启」。
-- **修改供应商时的维护流程**：修改供应商、模型或别名前，请先在「破除百限」面板停用对应站点规则；无法证实的热变更或删除未确认将保持暂停直至受控重启。
+- **免重启热更新**：供应商、凭据、模型和别名可直接修改。后台核对后一次性切换目录；已删除的凭据停止折叠，尚未加载的新增凭据先每 `2` 秒核对一次，共 `5` 次，之后回到常规周期，不影响其他凭据。也可点击「刷新供应商」立即核对。
+- **模型匹配与编辑**：按 CPA 选路并展开别名后的执行模型名匹配，不包括执行器后置覆盖（例如 `payload.override` 改名）。自动收录优先保留配置原名；没有对应原名时，收录去除思考后缀后的执行模型名，仍可在「修改模型」中保留或移除。
 
 ## 折叠算法（保持不变）
 
@@ -36,7 +37,7 @@ plugins:
 Windows C++17／MSVC，默认工具链入口 `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`。
 
 ```powershell
-# 构建 DLL（xingchi-turn-fold-v0.4.0.dll）并运行全部单元测试
+# 构建 DLL（xingchi-turn-fold-v0.5.0.dll）并运行全部单元测试
 .\build.ps1
 # 隔离输出并只跑指定用例
 .\build.ps1 -OutputDir "C:\临时目录\turn-fold" -Case @('test_panel_html_zero_config_and_auth_contract')

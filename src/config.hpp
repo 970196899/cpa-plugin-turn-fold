@@ -35,6 +35,7 @@ struct FoldRule {
     bool manually_disabled = false;
     std::vector<std::string> legacy_auth_ids;
     std::vector<std::string> allowed_auth_ids;
+    std::vector<std::string> fallback_models;
 };
 
 // Full plugin configuration (keeps trigger_turns/keep_turns directly accessible for folder.cpp).
@@ -74,6 +75,7 @@ struct PluginConfig {
 
 struct JsonValue;
 bool parse_fold_rule(const JsonValue& value, FoldRule& rule);
+PluginConfig parse_plugin_config_node(const JsonValue& node, std::vector<std::string>* warnings = nullptr);
 
 PluginConfig parse_plugin_config_yaml(std::string_view yaml_text,
                                       std::vector<std::string>* warnings = nullptr);

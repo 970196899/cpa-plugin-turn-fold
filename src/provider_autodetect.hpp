@@ -63,6 +63,8 @@ struct JsonValue;
 
 // 共用 YAML 解析器；配置读回可能含口令，由调用方以 ScopedJsonZero 清零。
 bool parse_yaml_to_json(std::string_view yaml, JsonValue& out, std::string* err = nullptr);
+bool parse_catalog_document(std::string_view yaml, JsonValue& doc, ProviderCatalog& catalog,
+                            std::string* err = nullptr);
 void clear_sensitive_json(JsonValue& value) noexcept;
 struct ScopedJsonZero {
     JsonValue& value;

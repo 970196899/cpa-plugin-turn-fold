@@ -15,6 +15,7 @@ namespace xctf {
 struct RuntimeCredentialMatch {
     ProviderCredential credential;
     std::unordered_set<std::string> selected_models;
+    std::unordered_set<std::string> fallback_models;
 };
 
 struct RuntimeMatchSnapshot {
@@ -28,6 +29,12 @@ std::string plugin_node_fingerprint(const JsonValue& value);
 std::string non_plugin_config_fingerprint(const JsonValue& root);
 std::string plugin_settings_fingerprint(const JsonValue& node);
 bool runtime_catalog_matches(const ProviderCatalog& catalog, const JsonValue& host_models);
+struct CatalogReadiness {
+    bool valid = false;
+    std::unordered_set<std::string> ready_auth_ids, pending_auth_ids;
+};
+CatalogReadiness reconcile_runtime_catalog(const ProviderCatalog& catalog,
+    const std::unordered_set<std::string>& previous_ready, const JsonValue& host_models);
 
 bool is_closed_static_provider_type(std::string_view provider_type);
 bool is_closed_static_auth_id(std::string_view auth_id);
@@ -60,6 +67,8 @@ struct TerminalRequestEvidence {
     std::string auth_id;
     std::string provider_key;
     std::string resolved_model;
+    bool resolved_model_is_fallback = false;
+    bool credential_in_scope = false;
     bool directory_epoch_matches = false;
     int observed_turns = -1;
     int entry_trigger_turns = 95;
@@ -88,6 +97,9 @@ std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const P
                                                                           const ProviderCatalog& catalog);
 std::shared_ptr<const RuntimeMatchSnapshot> build_runtime_match_snapshot(const PersistedState& state,
                                                                           const ProviderCatalog& catalog);
+std::shared_ptr<const RuntimeMatchSnapshot> build_zero_config_snapshot(
+    const PersistedState& state, const ProviderCatalog& catalog,
+    const std::unordered_set<std::string>* ready_auth_ids = nullptr);
 
 std::string new_rule_id();
 PluginConfig migrate_legacy_config(const PluginConfig& legacy, const ProviderCatalog& catalog);
@@ -96,6 +108,13 @@ bool resolve_selected_model(const ProviderCredential& credential,
                             std::string_view routed_model,
                             std::string_view actual_model,
                             std::string& configured_name);
+bool execution_model_allowed(const ProviderCredential& credential, std::string_view routed,
+                             std::string_view executed);
+bool matches_execution_model(const RuntimeCredentialMatch& match, std::string_view routed,
+                             std::string_view executed);
+bool resolve_enrollment_model(const ProviderCredential& credential, std::string_view routed,
+                              std::string_view executed, std::string& stored_name,
+                              bool& is_fallback);
 
 bool provider_model_available(const ProviderEntry& provider, std::string_view model);
 std::string public_provider_key(std::string_view key);

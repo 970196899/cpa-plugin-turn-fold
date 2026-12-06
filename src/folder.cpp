@@ -1,6 +1,7 @@
 #include "folder.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <unordered_set>
 #include <vector>
 
@@ -693,18 +694,11 @@ enum class RespItemKind {
     ToolOutput
 };
 
-RespItemKind classify_responses_item(const JsonValue& item) {
-    if (!item.is_object()) {
-        return RespItemKind::Unsupported;
-    }
-    const std::string* type_s = get_str(item, "type");
-    std::string t = type_s ? *type_s : std::string();
+RespItemKind classify_responses_fields(std::string_view t, std::string_view role) {
     if (t.empty() || t == "message") {
-        const std::string* role = get_str(item, "role");
-        if (!role) return RespItemKind::Unsupported;
-        if (*role == "system" || *role == "developer") return RespItemKind::SystemMsg;
-        if (*role == "user") return RespItemKind::UserMsg;
-        if (*role == "assistant") return RespItemKind::AssistantMsg;
+        if (role == "system" || role == "developer") return RespItemKind::SystemMsg;
+        if (role == "user") return RespItemKind::UserMsg;
+        if (role == "assistant") return RespItemKind::AssistantMsg;
         return RespItemKind::Unsupported;
     }
     if (t == "reasoning") {
@@ -717,6 +711,14 @@ RespItemKind classify_responses_item(const JsonValue& item) {
         return RespItemKind::ToolOutput;
     }
     return RespItemKind::Unsupported;
+}
+
+RespItemKind classify_responses_item(const JsonValue& item) {
+    if (!item.is_object()) return RespItemKind::Unsupported;
+    const auto* type = get_str(item, "type");
+    const auto* role = get_str(item, "role");
+    return classify_responses_fields(type ? std::string_view(*type) : std::string_view{},
+                                     role ? std::string_view(*role) : std::string_view{});
 }
 
 std::string render_responses_tool_output(const JsonValue& item) {
@@ -986,6 +988,102 @@ FoldResult fold_openai_responses(JsonValue& root, const PluginConfig& cfg) {
 
 } // namespace
 
+#ifdef XCTF_TESTING
+thread_local BodyProbe test_body_probe;
+#endif
+
+bool supports_fold_source(std::string_view source_format) {
+    const auto fmt = to_lower_ascii(source_format);
+    return fmt == "claude" || fmt == "openai" || fmt == "openai-response" || fmt == "codex";
+}
+
+bool body_cannot_reach_turn_threshold(std::string_view body, int trigger_turns) noexcept {
+    // 每个可独立计轮的条目至少占用 {"role":"assistant"} 的 20 字节。
+    return trigger_turns > 0 && body.size() % 4 == 0 &&
+        (body.size() / 4 * 3) / 20 < static_cast<size_t>(trigger_turns);
+}
+
+TurnScanResult scan_request_turns(std::string_view source_format, std::string_view body, int trigger_turns) {
+    const auto fmt = to_lower_ascii(source_format);
+    const bool responses = fmt == "openai-response" || fmt == "codex";
+    if (!responses && fmt != "claude" && fmt != "openai") return {};
+    using K = JsonTokenKind;
+    enum class Field { Other, Role, Type };
+    const auto decode = [](std::string_view token, std::string& scratch) -> std::string_view {
+        const auto value = token.substr(1, token.size() - 2);
+        // 更长的转义串不可能等于用于计轮的任何字面量。
+        if (value.size() > 6 * std::string_view("custom_tool_call_output").size()) return "?";
+        if (value.find('\\') == std::string_view::npos) return value;
+        return decode_json_string_token(token, scratch) ? std::string_view(scratch) : std::string_view("?");
+    };
+    size_t depth = 0;
+    int turns = 0;
+    bool have_list = false, list_value = false, in_list = false, joined_tools = false;
+    bool have_role = false, have_type = false, string_role = false;
+    Field field = Field::Other;
+    std::string key_buffer, role_buffer, type_buffer;
+    std::string_view role, type;
+    const auto visit = [&](K kind, std::string_view value) {
+        if (kind == K::Key) {
+            if (depth == 1) {
+                list_value = decode(value, key_buffer) == (responses ? "input" : "messages");
+                if (list_value) {
+                    if (have_list) return false;
+                    have_list = true;
+                }
+            } else if (in_list && depth == 3) {
+                const auto name = decode(value, key_buffer);
+                if (name == "role") {
+                    if (have_role) return false;
+                    have_role = true;
+                    field = Field::Role;
+                } else if (responses && name == "type") {
+                    if (have_type) return false;
+                    have_type = true;
+                    field = Field::Type;
+                } else field = Field::Other;
+            }
+            return true;
+        }
+        if (kind == K::ArrayEnd || kind == K::ObjectEnd) {
+            if (in_list && depth == 3) {
+                if (!responses && !string_role) return false;
+                const auto item = responses ? classify_responses_fields(type, role) :
+                    (role == "assistant" ? RespItemKind::AssistantMsg : RespItemKind::UserMsg);
+                if (item == RespItemKind::Unsupported) return false;
+                if (item == RespItemKind::AssistantMsg || (item == RespItemKind::ToolCall && !joined_tools)) {
+                    if (turns == (std::numeric_limits<int>::max)()) return false;
+                    ++turns;
+                }
+                joined_tools = item == RespItemKind::AssistantMsg || item == RespItemKind::ToolCall;
+            } else if (in_list && depth == 2) in_list = false;
+            --depth;
+            return true;
+        }
+        if (depth == 0 && kind != K::ObjectStart) return false;
+        if (depth == 1 && list_value) {
+            list_value = false;
+            if (kind == K::ArrayStart) in_list = true;
+            else if (!responses || kind != K::String) return false;
+        } else if (in_list && depth == 2) {
+            if (kind != K::ObjectStart) return false;
+            have_role = have_type = string_role = false;
+            field = Field::Other;
+            role = type = {};
+        } else if (in_list && depth == 3) {
+            if (kind == K::String && field == Field::Role) {
+                string_role = true;
+                role = decode(value, role_buffer);
+            } else if (kind == K::String && field == Field::Type) type = decode(value, type_buffer);
+            field = Field::Other;
+        }
+        if (kind == K::ArrayStart || kind == K::ObjectStart) ++depth;
+        return true;
+    };
+    if (!walk_json_tokens(body, visit) || (!responses && !have_list)) return {};
+    return {turns < trigger_turns ? TurnScanState::BelowThreshold : TurnScanState::AtOrAboveThreshold, turns};
+}
+
 FoldResult fold_request_body(std::string_view source_format,
                              std::string_view raw_body,
                              const PluginConfig& cfg) {
@@ -998,6 +1096,9 @@ FoldResult fold_request_body(std::string_view source_format,
 
     JsonValue root;
     std::string parse_err;
+#ifdef XCTF_TESTING
+    ++test_body_probe.trees;
+#endif
     if (!json_parse(raw_body, root, &parse_err)) {
         res.status = FoldStatus::ParseError;
         res.error = "json parse failed: " + parse_err;

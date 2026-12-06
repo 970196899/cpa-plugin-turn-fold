@@ -63,19 +63,6 @@ std::shared_ptr<xctf::HostBootContext> capture_boot_context() {
     stamp.LowPart = creation.dwLowDateTime;
     stamp.HighPart = creation.dwHighDateTime;
     boot->created_at = stamp.QuadPart;
-    wchar_t marker[256] = {};
-    SetLastError(ERROR_SUCCESS);
-    const DWORD length = GetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_RUNTIME", marker, 256);
-    if (length >= 256 || (length == 0 && GetLastError() != ERROR_ENVVAR_NOT_FOUND && GetLastError() != ERROR_SUCCESS)) return boot;
-    for (DWORD i = 0; i < length; ++i) {
-        if (marker[i] > 127) return boot;
-        boot->previous_process_marker.push_back(static_cast<char>(marker[i]));
-    }
-    boot->save_process_marker = [pid = boot->process_id, created = boot->created_at](std::string_view state) {
-        const std::string value = std::to_string(pid) + ":" + std::to_string(created) + ":" + std::string(state);
-        const std::wstring wide(value.begin(), value.end());
-        return SetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_RUNTIME", wide.c_str()) != 0;
-    };
     // 清理旧版残留实例锁（v0.4.0 零配置模式不再启用实例锁）
     SetEnvironmentVariableW(L"CPA_XINGCHI_TURN_FOLD_IDENTITY_LOCK", nullptr);
 
@@ -141,37 +128,9 @@ std::shared_ptr<xctf::HostBootContext> capture_boot_context() {
     }
 
     const std::string cfg_path = boot->config_path;
-    boot->read_disk_config = [cfg_path](std::string& out_yaml, std::string& out_sha256, std::string& out_err) {
-        return xctf::read_stable_disk_file(cfg_path, out_yaml, out_sha256, out_err);
-    };
-
-    std::string text;
-    xctf::ScopedStringZero text_guard(text);
-    std::string sha256;
-    std::string read_err;
-    if (!xctf::read_stable_disk_file(cfg_path, text, sha256, read_err)) {
-        boot->config_error = read_err;
-        return boot;
-    }
-    xctf::JsonValue config;
-    xctf::ScopedJsonZero config_guard(config);
-    if (!xctf::parse_yaml_to_json(text, config) || !config.is_object()) {
-        boot->config_error = "invalid_yaml";
-        return boot;
-    }
-    const auto* plugins = config.find("plugins");
-    const auto* configs = plugins ? plugins->find("configs") : nullptr;
-    const auto* node = configs ? configs->find("xingchi-turn-fold") : nullptr;
-    if (node && node->is_object()) {
-        boot->plugin_fingerprint = xctf::plugin_node_fingerprint(*node);
-        boot->startup_settings_fingerprint = xctf::plugin_settings_fingerprint(*node);
-    }
-    boot->startup_catalog_fingerprint = xctf::non_plugin_config_fingerprint(config);
-    boot->config_sha256 = sha256;
-    boot->startup_config_unchanged = [cfg_path, sha256]() {
-        std::string cur_text, cur_sha, cur_err;
-        xctf::ScopedStringZero g(cur_text);
-        return xctf::read_stable_disk_file(cfg_path, cur_text, cur_sha, cur_err) && cur_sha == sha256;
+    boot->read_config_file = [cfg_path](const xctf::ConfigFileStamp* cached, xctf::ConfigFileStamp& stamp,
+                                      std::string& yaml, std::string& sha, std::string& err) {
+        return xctf::read_config_file(cfg_path, cached, stamp, yaml, sha, err);
     };
     return boot;
 }

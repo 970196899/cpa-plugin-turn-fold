@@ -109,6 +109,17 @@ StateWriteOutcome save_state_cas(
     std::string& out_err,
     std::function<bool(std::string_view tmp_path)> inject_fault = nullptr);
 
+struct ConfigFileStamp {
+    uint64_t last_write_100ns = 0, size = 0, volume_serial = 0, file_index = 0;
+    bool operator==(const ConfigFileStamp& other) const noexcept {
+        return last_write_100ns == other.last_write_100ns && size == other.size &&
+               volume_serial == other.volume_serial && file_index == other.file_index;
+    }
+};
+enum class ConfigReadOutcome { Read, Unchanged, Failed };
+ConfigReadOutcome read_config_file(std::string_view path, const ConfigFileStamp* cached,
+    ConfigFileStamp& stamp, std::string& text, std::string& sha256, std::string& error);
+
 bool read_stable_disk_file(std::string_view path,
                            std::string& out_text,
                            std::string& out_sha256,

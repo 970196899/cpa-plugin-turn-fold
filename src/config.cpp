@@ -75,6 +75,7 @@ bool parse_fold_rule(const JsonValue& value, FoldRule& out) {
         !read_strings(value, "models", rule.models) ||
         !read_strings(value, "legacy_auth_ids", rule.legacy_auth_ids) ||
         !read_strings(value, "allowed_auth_ids", rule.allowed_auth_ids) ||
+        !read_strings(value, "fallback_models", rule.fallback_models) ||
         !read_bool(value, "enabled", rule.enabled) ||
         !read_bool(value, "pending_provider", rule.pending_provider) ||
         !read_bool(value, "auto_enrolled", rule.auto_enrolled) ||
@@ -85,15 +86,20 @@ bool parse_fold_rule(const JsonValue& value, FoldRule& out) {
 }
 
 PluginConfig parse_plugin_config_yaml(std::string_view yaml_text, std::vector<std::string>* warnings) {
+    if (trim_ascii(yaml_text).empty()) return {};
+    JsonValue root;
+    ScopedJsonZero root_guard(root);
+    parse_yaml_to_json(yaml_text, root);
+    return parse_plugin_config_node(root, warnings);
+}
+
+PluginConfig parse_plugin_config_node(const JsonValue& root, std::vector<std::string>* warnings) {
     PluginConfig cfg;
-    if (trim_ascii(yaml_text).empty()) return cfg;
     const auto invalid = [&](const char* message) {
         cfg.valid = false;
         if (warnings) warnings->push_back(message);
     };
-    JsonValue root;
-    ScopedJsonZero root_guard(root);
-    if (!parse_yaml_to_json(yaml_text, root) || !root.is_object()) {
+    if (!root.is_object()) {
         invalid("invalid plugin configuration YAML");
         return cfg;
     }
