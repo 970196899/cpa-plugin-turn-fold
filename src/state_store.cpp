@@ -591,6 +591,15 @@ std::string serialize_persisted_state(const PersistedState& state) {
     root.set("keep_turns", JsonValue::make_int(state.keep_turns));
     root.set("refresh_interval_seconds", JsonValue::make_int(state.refresh_interval_seconds));
     root.set("auto_enroll_enabled", JsonValue::make_bool(state.auto_enroll_enabled));
+    root.set("gpt_client_compat", JsonValue::make_bool(state.gpt_client_compat));
+    JsonValue replacements = JsonValue::make_array();
+    for (const auto& replacement : state.gpt_identity_replacements) {
+        JsonValue item = JsonValue::make_object();
+        item.set("original", JsonValue::make_string(replacement.original));
+        item.set("replacement", JsonValue::make_string(replacement.replacement));
+        replacements.as_array().push_back(std::move(item));
+    }
+    root.set("gpt_identity_replacements", std::move(replacements));
     root.set("entry_seq_high_water", JsonValue::make_uint(state.entry_seq_high_water));
     root.set("auto_reopen_seq", JsonValue::make_uint(state.auto_reopen_seq));
     root.set("records_clear_seq", JsonValue::make_uint(state.records_clear_seq));
@@ -662,6 +671,26 @@ bool deserialize_persisted_state(std::string_view json_text,
     if (const auto* f = root.find("auto_enroll_enabled")) {
         if (!f->is_bool()) return false;
         st.auto_enroll_enabled = f->as_bool();
+    }
+    if (const auto* f = root.find("gpt_client_compat")) {
+        if (!f->is_bool()) return false;
+        st.gpt_client_compat = f->as_bool();
+    }
+    if (const auto* f = root.find("gpt_identity_replacements")) {
+        if (!f->is_array()) return false;
+        std::unordered_set<std::string> originals;
+        std::vector<GptIdentityReplacement> parsed;
+        parsed.reserve(f->as_array().size());
+        for (const auto& item : f->as_array()) {
+            if (!item.is_object()) return false;
+            const auto* original = item.find("original");
+            const auto* replacement = item.find("replacement");
+            if (!original || !original->is_string() || original->as_string().empty() ||
+                !replacement || !replacement->is_string() || !originals.insert(original->as_string()).second)
+                return false;
+            parsed.push_back({original->as_string(), replacement->as_string()});
+        }
+        st.gpt_identity_replacements = std::move(parsed);
     }
     if (root.find("entry_seq_high_water") && !parse_u64_field(root.find("entry_seq_high_water"), st.entry_seq_high_water)) return false;
     if (root.find("auto_reopen_seq") && !parse_u64_field(root.find("auto_reopen_seq"), st.auto_reopen_seq)) return false;

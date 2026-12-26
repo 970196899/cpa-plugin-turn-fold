@@ -1,4 +1,4 @@
-# 破除百限 (`xingchi-turn-fold` v0.5.0)
+# 破除百限 (`xingchi-turn-fold` v0.6.0)
 
 CLIProxyAPI 8.1.15 的零配置对话历史折叠插件（保留原插件 ID `xingchi-turn-fold` 与商店源以支持平滑升级）。长对话达到触发轮数时，将早期历史按原有算法折叠为文本，保留尾部消息、系统提示和工具结果，并在未配置站点触发轮数限制 `400` 时自动收录并开启折叠。
 
@@ -19,7 +19,8 @@ plugins:
 ```
 
 - **文件模式定位**：有 `-config`/`--config` 仅读该路径（兼容相对/绝对），否则仅读工作目录 `config.yaml`，不跨目录猜测；检测到 Home/Postgres/对象存储/Git 等非文件模式时自动暂停并提示不支持。
-- **独立持久化**：规则、参数与最近 `50` 条触发记录保存至 `xingchi-turn-fold-data/state.json`（不回写 `config.yaml`，绝不写入 `.shadow` 或系统临时缓存）。首次从 `v0.2.x` 或 `v0.3.0` 升级时自动导入并落盘。
+- **独立持久化**：规则、参数、星驰 gpt 客户端兼容开关/身份句替换表与最近 `50` 条触发记录保存至 `xingchi-turn-fold-data/state.json`（不回写 `config.yaml`，绝不写入 `.shadow` 或系统临时缓存）。首次从 `v0.2.x` 或 `v0.3.0` 升级时自动导入并落盘。
+- **星驰 gpt 兼容改写**：仅对 `api-keys.codex` 中名称以「星驰API」开头且解析后为 `gpt-*` 的 Claude Messages 请求，定点替换系统身份句并临时改名 `ToolSearch`；流式与非流式响应按实际请求还原工具名，面板可即时开关并编辑替换表。
 - **口令记忆与停发**：打开 CPA 菜单「破除百限」，首次手填当前站点管理口令验证通过后，持久化保存在本插件同源隔离存储（IndexedDB `xctf-auth-db`），刷新/重开免重输；不读取也不登出主面板。同源多标签页支持原子撤销与「清除口令」，存储不可用时自动退回本页内存手填。
 
 ## 触发自动收录与维护流程
@@ -37,7 +38,7 @@ plugins:
 Windows C++17／MSVC，默认工具链入口 `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`。
 
 ```powershell
-# 构建 DLL（xingchi-turn-fold-v0.5.0.dll）并运行全部单元测试
+# 构建 DLL（xingchi-turn-fold-v0.6.0.dll）并运行全部单元测试
 .\build.ps1
 # 隔离输出并只跑指定用例
 .\build.ps1 -OutputDir "C:\临时目录\turn-fold" -Case @('test_panel_html_zero_config_and_auth_contract')

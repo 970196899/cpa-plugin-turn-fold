@@ -38,6 +38,7 @@ struct ProviderCredential {
     std::string prefix;
     std::vector<OrderedModel> routing_models;
     std::vector<std::string> excluded_models;
+    bool from_api_keys_codex = false;
 };
 
 bool model_is_excluded(const ProviderCredential& credential, const OrderedModel& model);
@@ -50,6 +51,7 @@ struct ProviderEntry {
     std::string prefix;
     std::vector<ProviderCredential> credentials;
     std::vector<ProviderModelEntry> models;
+    bool from_api_keys_codex = false;
     bool ambiguous = false;
 };
 

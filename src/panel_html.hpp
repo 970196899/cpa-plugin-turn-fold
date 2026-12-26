@@ -7,12 +7,13 @@ inline constexpr char kPanelHtml[] = R"XCTFPANEL(<!doctype html>
 :root{color-scheme:light;--bg:#f5f6f8;--surface:#fff;--text:#242830;--muted:#67707d;--line:#dce2e8;--accent:#2f6fae;--danger:#b83f48;--warn:#8a6015;--soft:#edf3fa;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
 [data-theme=dark]{color-scheme:dark;--bg:#15171b;--surface:#1e2228;--text:#eef0f3;--muted:#aeb5c0;--line:#38404b;--accent:#70a7e3;--danger:#f08a91;--warn:#e2bc71;--soft:#263447}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}main{max-width:1160px;margin:0 auto;padding:32px 24px 60px}header{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:24px}h1{font-size:25px;letter-spacing:.02em;margin:0}h2{font-size:17px;margin:0 0 14px}p{margin:8px 0}.muted{color:var(--muted)}.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}button,input,select{font:inherit}button{cursor:pointer;border:1px solid var(--line);border-radius:7px;padding:8px 14px;background:var(--surface);color:var(--text)}button:hover:not(:disabled){border-color:var(--accent)}button.primary{background:var(--accent);color:var(--surface);border-color:var(--accent)}button.danger{color:var(--danger)}button:disabled{cursor:default;opacity:.5}input[type=password],input[type=number],select{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:9px 11px;max-width:100%}input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input[type=checkbox]{accent-color:var(--accent)}section{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:22px;margin-bottom:20px}.message{border-left:3px solid var(--accent);padding:10px 14px;margin-bottom:20px;background:var(--soft);white-space:pre-line}.message.error{border-color:var(--danger);color:var(--danger)}.message:empty{display:none}.recover-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--warn);border-radius:8px;margin-bottom:20px;background:var(--soft)}#directory-note{color:var(--warn);white-space:pre-line}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}th{color:var(--muted);font-weight:500;font-size:12px}th,td{border-bottom:1px solid var(--line);padding:13px 10px;vertical-align:top}td:first-child,th:first-child{padding-left:0}tbody tr:last-child td{border-bottom:0}td.actions-cell{white-space:nowrap}td.actions-cell button{padding:4px 10px}.provider-name{font-weight:600}.provider-detail{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.tag{display:inline-block;padding:2px 8px;border:1px solid var(--line);border-radius:5px;font-size:12px;margin:0 5px 5px 0;overflow-wrap:anywhere}.tag.auto{border-color:var(--accent);color:var(--accent)}.tag.invalid{color:var(--danger)}.status{font-size:12px;color:var(--muted)}.params{display:flex;flex-wrap:wrap;align-items:end;gap:16px}.field{display:grid;gap:6px}.field input[type=number]{width:160px}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}.maintenance{font-size:12px;color:var(--muted);margin-top:18px;border-top:1px solid var(--line);padding-top:14px}#empty,#records-empty{padding:24px 0;text-align:center;color:var(--muted)}#auth{display:flex;flex-wrap:wrap;align-items:end;gap:12px}#auth p{flex-basis:100%;font-size:12px}dialog{width:min(570px,calc(100% - 30px));padding:25px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--text)}dialog::backdrop{background:#0008}dialog select{width:100%}#model-options{max-height:290px;overflow:auto;border:1px solid var(--line);border-radius:7px;padding:10px 12px;margin:8px 0 14px}#model-options label{display:flex;align-items:start;gap:9px;padding:7px 0}#model-options small{display:block;color:var(--muted)}.dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}#dialog-message{color:var(--danger);white-space:pre-line}.enabled-row{display:flex;align-items:center;gap:8px;margin-top:15px}.login-state{font-size:12px;color:var(--muted)}[hidden]{display:none!important}
 </style></head><body><main>
-<header><div><h1>破除百限</h1><p class="muted">安装即用：自动折叠超长对话早期历史，触限自动收录站点与模型（保留尾部消息与工具上下文）。</p></div><div class="actions"><button id="add-rule" class="primary" disabled>添加生效站点</button><button id="refresh-providers" disabled>刷新供应商</button><button id="clear-auth" class="danger">清除口令</button></div></header>
+<header><div><h1>破除百限</h1><p class="muted">安装即用：自动折叠超长对话早期历史，触限自动收录站点与模型（保留尾部消息与工具上下文）。 插件版本 v0.6.0。</p></div><div class="actions"><button id="add-rule" class="primary" disabled>添加生效站点</button><button id="refresh-providers" disabled>刷新供应商</button><button id="clear-auth" class="danger">清除口令</button></div></header>
 <section id="auth"><label class="field">CPA 管理口令<input id="management-key" type="password" autocomplete="off" spellcheck="false" placeholder="输入当前站点的 CPA 管理口令"></label><button id="connect" class="primary">验证并记忆口令</button><span id="login-state" class="login-state">正在检查浏览器隔离存储...</span><p class="muted">首次手填验证通过后仅保存在本插件当前站点的隔离存储中，不读取也不影响 CPA 主面板登录态。</p></section>
 <div id="message" class="message" role="status" aria-live="polite"></div>
 <div id="recover-bar" class="recover-bar" hidden><span id="recover-text"></span><button id="btn-save-memory" class="primary">确认保存至磁盘</button><button id="btn-reload-disk">刷新采用磁盘最新状态</button></div>
 <section><h2>已配置折叠的供应商</h2><p id="directory-note"></p><div class="table-wrap"><table><thead><tr><th>供应商</th><th>已选模型</th><th>启用 / 运行状态</th><th>操作</th></tr></thead><tbody id="rules"></tbody></table></div><div id="empty">验证口令后查看已配置站点。</div></section>
 <section><h2>折叠触发设置</h2><div class="params"><label class="field">触发轮数<input id="trigger-turns" type="number" min="2" step="1" value="95" disabled></label><label class="field">保留轮数<input id="keep-turns" type="number" min="1" step="1" value="40" disabled></label><button id="save-params" class="primary" disabled>保存参数</button><label class="enabled-row"><input id="auto-enroll-toggle" type="checkbox" checked disabled>触发自动收录（触限 400 自动加入并启用）</label></div><p class="muted">默认 95 轮触发、保留 40 轮。关闭自动收录仅停止自动改规则，不影响已有启用站点。</p></section>
+<section id="gpt-compat-section"><h2>星驰 gpt 模型兼容改写</h2><label class="enabled-row"><input id="gpt-compat-toggle" type="checkbox" disabled>星驰 gpt 模型兼容改写（即时生效）</label><div class="section-head"><h2>身份句替换表</h2><div class="actions"><button id="gpt-add">添加</button><button id="gpt-default">恢复默认</button></div></div><div id="gpt-replacements"></div><button id="gpt-save" class="primary" disabled>保存兼容设置</button></section>
 <section><div class="section-head"><h2>触发记录（最近 50 条）</h2><button id="clear-records" disabled>清空记录</button></div><div class="table-wrap"><table><thead><tr><th>站点 / 模型</th><th>入口</th><th>处理状态</th><th>次数</th></tr></thead><tbody id="records"></tbody></table></div><div id="records-empty">暂无触发记录。</div></section>
 <dialog id="rule-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title">添加生效站点</h2><label class="field">供应商<select id="provider-select"></select></label><p class="muted">模型多选（实际名称与配置别名）</p><div id="model-options"></div><label class="enabled-row"><input id="rule-enabled" type="checkbox" checked>启用此站点折叠</label><p id="dialog-message" role="alert"></p><div class="dialog-actions"><button id="cancel-rule">取消</button><button id="save-rule" class="primary">保存</button></div></dialog>
 )XCTFPANEL"
@@ -22,7 +23,14 @@ const API='/v0/management/plugins/xingchi-turn-fold';
 const DB_NAME='xctf-auth-db';
 const STORE='kv';
 const $=id=>document.getElementById(id);
+const GPT_DEFAULTS=[
+  {original:"You are Claude Code, Anthropic's official CLI for Claude.",replacement:"You are Codex, OpenAI's official CLI for coding."},
+  {original:"You are a Claude agent, built on Anthropic's Claude Agent SDK.",replacement:"You are a Codex agent, built on OpenAI's Codex agent SDK."},
+  {original:"You are an agent for Claude Code, Anthropic's official CLI for Claude.",replacement:"You are an agent for Codex CLI, OpenAI's official coding CLI."}
+];
 
+let gptDraftRevision=null;
+let gptDraft=[];
 let db=null;
 let storageAvailable=false;
 let pageAuthEpoch=0;
@@ -303,7 +311,56 @@ async function loadState(){
   if(data)await onStateLoaded(data);
 }
 
+function resetGptDraftFromState(){
+  gptDraft=(state&&Array.isArray(state.gpt_identity_replacements)?state.gpt_identity_replacements:GPT_DEFAULTS)
+    .map(x=>({original:String(x.original??''),replacement:String(x.replacement??'')}));
+  gptDraftRevision=state?state.ui_revision:null;
+}
+
+function renderGptReplacements(){
+  const box=$('gpt-replacements');
+  box.textContent='';
+  gptDraft.forEach((item,index)=>{
+    const row=document.createElement('div');row.className='params';row.style.margin='10px 0';
+    const original=document.createElement('input');original.type='text';original.value=item.original;original.setAttribute('aria-label','原句');
+    original.oninput=()=>{gptDraft[index].original=original.value;};
+    const replacement=document.createElement('input');replacement.type='text';replacement.value=item.replacement;replacement.setAttribute('aria-label','替换成');
+    replacement.oninput=()=>{gptDraft[index].replacement=replacement.value;};
+    const originalLabel=document.createElement('label');originalLabel.className='field';originalLabel.textContent='原句';originalLabel.appendChild(original);
+    const replacementLabel=document.createElement('label');replacementLabel.className='field';replacementLabel.textContent='替换成';replacementLabel.appendChild(replacement);
+    const remove=document.createElement('button');remove.className='danger';remove.textContent='删除该句';remove.disabled=busy;
+    remove.onclick=()=>{gptDraft.splice(index,1);renderGptReplacements();};
+    row.append(originalLabel,replacementLabel,remove);box.appendChild(row);
+  });
+}
+
+async function saveGptReplacements(){
+  if(!state)return;
+  const seen=new Set();
+  for(const item of gptDraft){
+    if(!item.original.trim()){setMsg('身份原句不能为空。',true);return;}
+    if(seen.has(item.original)){setMsg('身份原句不能重复。',true);return;}
+    seen.add(item.original);
+  }
+  busy=true;render();
+  const data=await apiJson('PUT','/gpt-compat',{ui_revision:state.ui_revision,gpt_identity_replacements:gptDraft});
+  busy=false;
+  if(data){await onStateLoaded(data);setMsg('身份句替换表已保存。',false);}
+  else{gptDraftRevision=null;render();}
+}
+
+async function setGptCompat(enabled){
+  if(!state)return;
+  const previous=Boolean(state.gpt_client_compat);
+  busy=true;render();
+  const data=await apiJson('PUT','/gpt-compat',{ui_revision:state.ui_revision,gpt_client_compat:Boolean(enabled)});
+  busy=false;
+  if(data){await onStateLoaded(data);setMsg('星驰 gpt 模型兼容改写设置已保存。',false);}
+  else{$('gpt-compat-toggle').checked=Boolean(state&&state.gpt_client_compat!==undefined?state.gpt_client_compat:previous);render();}
+}
+
 function render(){
+  if(state&&gptDraftRevision!==state.ui_revision)resetGptDraftFromState();
 )XCTFPANEL"
 R"XCTFPANEL(  const connected=Boolean(state);
   $('add-rule').disabled=!connected||busy;
@@ -312,7 +369,12 @@ R"XCTFPANEL(  const connected=Boolean(state);
   $('keep-turns').disabled=!connected||busy;
   $('save-params').disabled=!connected||busy;
   $('auto-enroll-toggle').disabled=!connected||busy;
+  $('gpt-compat-toggle').disabled=!connected||busy;
+  $('gpt-add').disabled=!connected||busy;
+  $('gpt-default').disabled=!connected||busy;
+  $('gpt-save').disabled=!connected||busy;
   $('clear-records').disabled=!connected||busy;
+  $('gpt-compat-toggle').checked=Boolean(connected&&state.gpt_client_compat!==false);
 
   const rbar=$('recover-bar');
   if(connected&&(state.write_failed||state.handover_unconfirmed||state.disk_conflict)){
@@ -384,6 +446,7 @@ R"XCTFPANEL(  const connected=Boolean(state);
     tr.appendChild(c1);tr.appendChild(c2);tr.appendChild(c3);tr.appendChild(c4);
     rbody.appendChild(tr);
   }
+  renderGptReplacements();
 }
 
 function openDialog(rule){
@@ -465,6 +528,10 @@ $('auto-enroll-toggle').onchange=async()=>{
   const d=await apiJson('PUT','/settings',{ui_revision:state.ui_revision,auto_enroll_enabled:$('auto-enroll-toggle').checked});
   if(d){await onStateLoaded(d);setMsg('自动收录开关已更新。',false);}
 };
+$('gpt-compat-toggle').onchange=()=>setGptCompat($('gpt-compat-toggle').checked);
+$('gpt-add').onclick=()=>{gptDraft.push({original:'',replacement:''});renderGptReplacements();};
+$('gpt-default').onclick=()=>{gptDraft=GPT_DEFAULTS.map(x=>({original:x.original,replacement:x.replacement}));renderGptReplacements();};
+$('gpt-save').onclick=()=>saveGptReplacements();
 $('clear-records').onclick=async()=>{
   const d=await apiJson('POST','/records/clear',{ui_revision:state.ui_revision});
   if(d){await onStateLoaded(d);setMsg('触发记录已清空。',false);}

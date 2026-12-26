@@ -96,6 +96,7 @@ private:
     int handle_register_or_reconfigure(std::string_view request, std::string& response_envelope);
     int handle_intercept_before(std::string_view request, std::string& response_envelope);
     int handle_intercept_after(std::string_view request, std::string& response_envelope);
+    int handle_response_intercept_after(std::string_view request, std::string& response_envelope);
     int handle_intercept_stream_chunk(std::string_view request, std::string& response_envelope);
     int handle_websocket_response_event(std::string_view request, std::string& response_envelope);
     int handle_request_complete(std::string_view request, std::string& response_envelope);
@@ -156,6 +157,8 @@ private:
         int observed_turns = -1;
         bool has_emitted_stream_chunk = false;
         bool observed_websocket_event = false;
+        std::string gpt_tool_alias;
+        bool gpt_compat_applied = false;
     };
 
     HostCallFn host_call_;

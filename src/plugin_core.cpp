@@ -511,7 +511,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string(u8"破除百限"));
-    meta.set("Version", JsonValue::make_string("0.5.0"));
+    meta.set("Version", JsonValue::make_string("0.6.0"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
@@ -554,6 +554,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue caps = JsonValue::make_object();
     caps.set("request_interceptor", JsonValue::make_bool(true));
+    caps.set("response_interceptor", JsonValue::make_bool(true));
     caps.set("response_stream_interceptor", JsonValue::make_bool(true));
     caps.set("websocket_response_observer", JsonValue::make_bool(true));
     caps.set("request_lifecycle_plugin", JsonValue::make_bool(true));
@@ -656,6 +657,10 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
             applied_local_lifecycle_ = callback_generation;
             local_config_ = std::move(rules_config);
             registered_ = true;
+            for (auto& entry : route_contexts_) {
+                entry.second.gpt_tool_alias.clear();
+                entry.second.gpt_compat_applied = false;
+            }
             req_config_ = std::move(new_req_cfg);
             if (boot_->is_non_file_mode) {
                 pause_local_catalog_locked(u8"当前 CPA 运行在非文件配置模式（" + boot_->non_file_mode_reason +
@@ -801,19 +806,90 @@ int PluginCore::handle_intercept_before(std::string_view request, std::string& r
 
 int PluginCore::handle_intercept_stream_chunk(std::string_view request, std::string& response_envelope) {
     JsonValue req;
-    if (json_parse(request, req) && req.is_object()) {
-        const auto* id = req.find("RequestID");
-        const auto* idx = req.find("ChunkIndex");
+    if (!json_parse(request, req) || !req.is_object()) {
+        response_envelope = make_ok_empty_envelope();
+        return 0;
+    }
+    std::string request_id;
+    std::string callback_id;
+    std::string alias;
+    const auto* id = req.find("RequestID");
+    if (id && id->is_string()) request_id = id->as_string();
+    if (const auto* cb = req.find("host_callback_id"); cb && cb->is_string()) callback_id = cb->as_string();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto idx = req.find("ChunkIndex");
         int64_t chunk_index = -1;
-        if (id && id->is_string() && idx && idx->as_int64(chunk_index) && chunk_index >= 0) {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = route_contexts_.find(id->as_string());
-            if (it != route_contexts_.end()) {
-                it->second.has_emitted_stream_chunk = true;
-            }
+        auto it = route_contexts_.find(request_id);
+        if (it != route_contexts_.end()) {
+            if (idx && idx->as_int64(chunk_index) && chunk_index >= 0) it->second.has_emitted_stream_chunk = true;
+            alias = it->second.gpt_tool_alias;
         }
     }
-    response_envelope = make_ok_empty_envelope();
+    const auto* body = req.find("Body");
+    if (!body || !body->is_string()) {
+        response_envelope = make_ok_empty_envelope();
+        return 0;
+    }
+    std::string raw_body;
+    if (!base64_decode(body->as_string(), raw_body)) {
+        emit_log_nothrow(callback_id, "warn", "failed to decode response stream Body; passing through");
+        response_envelope = make_ok_empty_envelope();
+        return 0;
+    }
+    const auto restored = restore_gpt_compat_response(raw_body, alias, true);
+    if (!restored.error.empty()) {
+        emit_log_nothrow(callback_id, "warn", "gpt compatibility response stream restore failed; passing through");
+        JsonValue result = JsonValue::make_object();
+        result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
+        response_envelope = make_ok_envelope(result);
+        return 0;
+    }
+    JsonValue result = JsonValue::make_object();
+    result.set("Body", JsonValue::make_string(base64_encode(restored.body)));
+    response_envelope = make_ok_envelope(result);
+    return 0;
+}
+
+int PluginCore::handle_response_intercept_after(std::string_view request,
+                                                std::string& response_envelope) {
+    JsonValue req;
+    if (!json_parse(request, req) || !req.is_object()) {
+        response_envelope = make_ok_empty_envelope();
+        return 0;
+    }
+    std::string request_id;
+    std::string callback_id;
+    std::string alias;
+    if (const auto* id = req.find("RequestID"); id && id->is_string()) request_id = id->as_string();
+    if (const auto* cb = req.find("host_callback_id"); cb && cb->is_string()) callback_id = cb->as_string();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = route_contexts_.find(request_id);
+        if (it != route_contexts_.end()) alias = it->second.gpt_tool_alias;
+    }
+    const auto* body = req.find("Body");
+    if (!body || !body->is_string()) {
+        response_envelope = make_ok_empty_envelope();
+        return 0;
+    }
+    std::string raw_body;
+    if (!base64_decode(body->as_string(), raw_body)) {
+        emit_log_nothrow(callback_id, "warn", "failed to decode response Body; passing through");
+        response_envelope = make_ok_empty_envelope();
+        return 0;
+    }
+    const auto restored = restore_gpt_compat_response(raw_body, alias, false);
+    if (!restored.error.empty()) {
+        emit_log_nothrow(callback_id, "warn", "gpt compatibility response restore failed; passing through");
+        JsonValue result = JsonValue::make_object();
+        result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
+        response_envelope = make_ok_envelope(result);
+        return 0;
+    }
+    JsonValue result = JsonValue::make_object();
+    result.set("Body", JsonValue::make_string(base64_encode(restored.body)));
+    response_envelope = make_ok_envelope(result);
     return 0;
 }
 
@@ -1107,6 +1183,9 @@ int PluginCore::handle_intercept_after(std::string_view request,
     // O(1) lock-only snapshot: NEVER blocks on HTTP, NEVER copies management_key
     RequestConfigSnapshot cfg;
     bool matched = false;
+    bool compat_matched = false;
+    bool compat_enabled = false;
+    std::vector<GptIdentityReplacement> compat_replacements;
     bool rules_mode = false;
     bool zero_config = false;
     uint64_t matched_generation = 0;
@@ -1161,6 +1240,8 @@ int PluginCore::handle_intercept_after(std::string_view request,
             auto rit = route_contexts_.find(request_id);
             if (rit != route_contexts_.end()) {
                 auto& rc = rit->second;
+                rc.gpt_tool_alias.clear();
+                rc.gpt_compat_applied = false;
                 probe_entry_seq = rc.entry_seq;
                 probe_trigger_turns = rc.entry_trigger_turns;
                 rc.after_auth_count++;
@@ -1226,6 +1307,30 @@ int PluginCore::handle_intercept_after(std::string_view request,
             matched = !auth_id.empty() && (auto_auth_ids_.count(auth_id) != 0 ||
                 std::find(cfg.target_auth_ids.begin(), cfg.target_auth_ids.end(), auth_id) != cfg.target_auth_ids.end());
         }
+        compat_enabled = !state_loaded_ || state_.gpt_client_compat;
+        compat_replacements = state_loaded_ ? state_.gpt_identity_replacements : default_gpt_identity_replacements();
+        if (compat_enabled && source_format == "claude" && model_value && model_value->is_string() &&
+            !request_id.empty()) {
+            const auto route = route_contexts_.find(request_id);
+            const auto owners = catalog_.by_auth_id.find(auth_id);
+            if (route != route_contexts_.end() && owners != catalog_.by_auth_id.end()) {
+                for (const auto owner : owners->second) {
+                    const auto& provider = catalog_.providers[owner];
+                    const std::string provider_prefix = u8"星驰API";
+                    if (provider.ambiguous || !provider.from_api_keys_codex ||
+                        provider.provider_name.compare(0, provider_prefix.size(), provider_prefix) != 0) continue;
+                    for (const auto& credential : provider.credentials) {
+                        if (credential.auth_id != auth_id) continue;
+                        std::string resolved;
+                        if (resolve_selected_model(credential, route->second.routed_model,
+                                                   model_value->as_string(), resolved) &&
+                            resolved.rfind("gpt-", 0) == 0) {
+                            compat_matched = true;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (rules_mode && model_value && model_value->is_string() && !model_value->as_string().empty()) {
         const auto key = snapshot->credentials.find(auth_id);
@@ -1241,14 +1346,14 @@ int PluginCore::handle_intercept_after(std::string_view request,
     }
     const auto passthrough = [&] { response_envelope = make_ok_empty_envelope(); return 0; };
     const JsonValue* body_v = req_json.find("Body");
-    if ((!matched && !probe_entry_seq) || !supports_fold_source(source_format) ||
+    if ((!matched && !compat_matched && !probe_entry_seq) || !supports_fold_source(source_format) ||
         !body_v || !body_v->is_string() || body_v->as_string().empty()) return passthrough();
     const auto record_turns = [&](int turns) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = route_contexts_.find(request_id);
         if (it != route_contexts_.end() && it->second.entry_seq == probe_entry_seq) it->second.observed_turns = turns;
     };
-    if (!matched && body_cannot_reach_turn_threshold(body_v->as_string(), probe_trigger_turns)) {
+    if (!matched && !compat_matched && body_cannot_reach_turn_threshold(body_v->as_string(), probe_trigger_turns)) {
         record_turns(-1);
         return passthrough();
     }
@@ -1264,7 +1369,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
     const auto scanned = scan_request_turns(source_format, raw_body, matched ? cfg.trigger_turns : probe_trigger_turns);
     if (scanned.state == TurnScanState::BelowThreshold) {
         if (!matched) record_turns(scanned.turns);
-        return passthrough();
+        if (!compat_matched) return passthrough();
     }
     if (!matched) {
         PluginConfig probe_cfg;
@@ -1272,47 +1377,80 @@ int PluginCore::handle_intercept_after(std::string_view request,
         probe_cfg.keep_turns = 1;
         const auto probe = fold_request_body(source_format, raw_body, probe_cfg);
         if (probe.status != FoldStatus::ParseError) record_turns(probe.total_turns);
-        return passthrough();
+        if (!compat_matched) return passthrough();
     }
 
-    PluginConfig fold_cfg;
-    fold_cfg.target_host = cfg.target_host;
-    fold_cfg.trigger_turns = cfg.trigger_turns;
-    fold_cfg.keep_turns = cfg.keep_turns;
-
-    FoldResult fold_res = fold_request_body(source_format, raw_body, fold_cfg);
-    if (fold_res.status == FoldStatus::Unchanged) {
-        response_envelope = make_ok_empty_envelope();
-        return 0;
+    std::string working_body = raw_body;
+    bool folded = false;
+    if (matched) {
+        PluginConfig fold_cfg;
+        fold_cfg.target_host = cfg.target_host;
+        fold_cfg.trigger_turns = cfg.trigger_turns;
+        fold_cfg.keep_turns = cfg.keep_turns;
+        const FoldResult fold_res = fold_request_body(source_format, raw_body, fold_cfg);
+        if (fold_res.status == FoldStatus::ParseError) {
+            emit_log_nothrow(callback_id, "warn",
+                             "turn-fold parse/validation failed (" + fold_res.error + "); passing through",
+                             auth_index, source_format);
+            if (!compat_matched) {
+                response_envelope = make_ok_empty_envelope();
+                return 0;
+            }
+            JsonValue result = JsonValue::make_object();
+            result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
+            response_envelope = make_ok_envelope(result);
+            return 0;
+        }
+        if (fold_res.status == FoldStatus::Folded) {
+            working_body = fold_res.body;
+            folded = true;
+        }
     }
-    if (fold_res.status == FoldStatus::ParseError) {
-        emit_log_nothrow(callback_id, "warn",
-                         "turn-fold parse/validation failed (" + fold_res.error + "); passing through",
-                         auth_index, source_format);
-        response_envelope = make_ok_empty_envelope();
-        return 0;
+
+    std::string gpt_alias;
+    bool compat_changed = false;
+    if (compat_matched) {
+        const auto compat = rewrite_gpt_compat_request(working_body, compat_replacements);
+        if (!compat.error.empty()) {
+            emit_log_nothrow(callback_id, "warn", "gpt compatibility rewrite failed; passing through",
+                             auth_index, source_format);
+            JsonValue result = JsonValue::make_object();
+            result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
+            response_envelope = make_ok_envelope(result);
+            return 0;
+        }
+        working_body = compat.body;
+        gpt_alias = compat.tool_alias;
+        compat_changed = compat.changed;
     }
 
-    JsonValue result = JsonValue::make_object();
-    result.set("Body", JsonValue::make_string(base64_encode(fold_res.body)));
-    std::string folded_response = make_ok_envelope(result);
+    if (!folded && !compat_changed) return passthrough();
     {
         std::lock_guard<std::mutex> lk(mu_);
         bool stale = cache_gen_ != matched_generation || active_snapshot_ != snapshot;
-        if (zero_config && active_snapshot_ && snapshot && cache_gen_ == matched_generation) {
+        if (matched && zero_config && active_snapshot_ && snapshot && cache_gen_ == matched_generation) {
             const auto current = active_snapshot_->credentials.find(auth_id);
             const auto previous = snapshot->credentials.find(auth_id);
             stale = current == active_snapshot_->credentials.end() || previous == snapshot->credentials.end() ||
                 current->second.credential.identity_digest != previous->second.credential.identity_digest ||
-                (active_snapshot_ != snapshot && !execution_model_allowed(current->second.credential, routed_model,
-                                                                          model_value->as_string()));
+                (active_snapshot_ != snapshot && model_value && model_value->is_string() &&
+                 !execution_model_allowed(current->second.credential, routed_model, model_value->as_string()));
         }
-        if (rules_mode && (stale || (zero_config && (shutdown_requested_ || !catalog_ready_ || disk_conflict_)))) {
+        if (matched && rules_mode && (stale || (zero_config && (shutdown_requested_ || !catalog_ready_ || disk_conflict_)))) {
             response_envelope = make_ok_empty_envelope();
             return 0;
         }
+        if (compat_matched) {
+            auto it = route_contexts_.find(request_id);
+            if (it != route_contexts_.end()) {
+                it->second.gpt_tool_alias = gpt_alias;
+                it->second.gpt_compat_applied = compat_changed;
+            }
+        }
     }
-    response_envelope = std::move(folded_response);
+    JsonValue result = JsonValue::make_object();
+    result.set("Body", JsonValue::make_string(base64_encode(working_body)));
+    response_envelope = make_ok_envelope(result);
     return 0;
 }
 
@@ -1570,6 +1708,9 @@ int PluginCore::handle_call(std::string_view method,
     }
     if (method == "response.intercept_stream_chunk") {
         return handle_intercept_stream_chunk(request, response_envelope);
+    }
+    if (method == "response.intercept_after") {
+        return handle_response_intercept_after(request, response_envelope);
     }
     if (method == "websocket.response_event") {
         return handle_websocket_response_event(request, response_envelope);
@@ -1953,6 +2094,15 @@ JsonValue PluginCore::zero_config_panel_state() const {
     }
     out.set("save_warning", JsonValue::make_string(save_warning_));
     out.set("auto_enroll_enabled", JsonValue::make_bool(state_.auto_enroll_enabled));
+    out.set("gpt_client_compat", JsonValue::make_bool(state_.gpt_client_compat));
+    JsonValue gpt_replacements = JsonValue::make_array();
+    for (const auto& replacement : state_.gpt_identity_replacements) {
+        JsonValue item = JsonValue::make_object();
+        item.set("original", JsonValue::make_string(replacement.original));
+        item.set("replacement", JsonValue::make_string(replacement.replacement));
+        gpt_replacements.as_array().push_back(std::move(item));
+    }
+    out.set("gpt_identity_replacements", std::move(gpt_replacements));
 
     JsonValue params = JsonValue::make_object();
     params.set("trigger_turns", JsonValue::make_int(state_.trigger_turns));
@@ -2226,6 +2376,87 @@ int PluginCore::handle_zero_config_management(const std::string& method,
             return response(200, zero_config_panel_state());
         }
         return error_resp(400, u8"不支持的恢复动作");
+    }
+
+    if (method == "PUT" && path == "/gpt-compat") {
+        const auto* compat_value = input.find("gpt_client_compat");
+        const auto* replacements_value = input.find("gpt_identity_replacements");
+        if (!compat_value && !replacements_value) return error_resp(400, u8"缺少兼容设置");
+        if (compat_value && !compat_value->is_bool()) return error_resp(400, u8"兼容开关必须是布尔值");
+        std::vector<GptIdentityReplacement> replacements;
+        if (replacements_value) {
+            if (!replacements_value->is_array()) return error_resp(400, u8"身份替换表必须是数组");
+            std::unordered_set<std::string> originals;
+            replacements.reserve(replacements_value->as_array().size());
+            for (const auto& item : replacements_value->as_array()) {
+                if (!item.is_object()) return error_resp(400, u8"身份替换表项目无效");
+                const auto* original = item.find("original");
+                const auto* replacement = item.find("replacement");
+                if (!original || !original->is_string() || original->as_string().empty() ||
+                    !replacement || !replacement->is_string() || !originals.insert(original->as_string()).second)
+                    return error_resp(400, u8"原句不能为空且不能重复，替换文字必须是字符串");
+                replacements.push_back({original->as_string(), replacement->as_string()});
+            }
+        }
+        if (disk_conflict_) return error_resp(409, "disk_version_conflict");
+        PersistedState next;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            next = state_;
+        }
+        if (compat_value) next.gpt_client_compat = compat_value->as_bool();
+        if (replacements_value) next.gpt_identity_replacements = std::move(replacements);
+        if (state_file_path_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                write_failed_ = true;
+                save_warning_ = u8"状态文件路径不可用，兼容设置未生效";
+            }
+            return error_resp(502, u8"状态文件路径不可用，已保留原有效设置");
+        }
+        uint64_t observed = expected_disk_version_;
+        std::string write_error;
+        const auto write = save_state_cas(state_file_path_, expected_disk_version_, next, observed, write_error);
+        if (write == StateWriteOutcome::DiskVersionConflict) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                disk_conflict_ = true;
+                observed_disk_version_ = observed;
+                has_observed_disk_version_ = true;
+                save_warning_ = u8"状态文件已被其他修改更新，请确认采用磁盘最新状态";
+            }
+            return error_resp(409, "disk_version_conflict");
+        }
+        if (write != StateWriteOutcome::Ok) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                write_failed_ = true;
+                save_warning_ = u8"兼容设置未落盘，已保留原有效设置";
+            }
+            return error_resp(502, u8"保存失败，已保留原有效设置");
+        }
+        const std::string p_hash = state_path_hash(state_file_path_);
+        const uint64_t next_ui = ui_revision_counter_ + 1;
+        const bool had_pending = handover_pending_by_path_.count(p_hash) != 0;
+        auto next_map = handover_pending_by_path_;
+        if (had_pending) next_map.erase(p_hash);
+        std::string handover_error;
+        const bool handover_ok = publish_handover_under_state_op(p_hash, next_ui, next_map, handover_error);
+        if (handover_ok) handover_pending_by_path_ = std::move(next_map);
+        const bool handover_failed_pending = !handover_ok && had_pending;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            expected_disk_version_ = observed;
+            write_failed_ = false;
+            disk_conflict_ = false;
+            has_observed_disk_version_ = false;
+            handover_unconfirmed_ = handover_failed_pending;
+            save_warning_ = handover_failed_pending ? u8"设置已落盘但换库交接映射未更新，请重新确认" : std::string();
+            state_ = std::move(next);
+            ui_revision_counter_ = next_ui;
+            rebuild_active_snapshot_locked();
+        }
+        return response(handover_failed_pending ? 500 : 200, zero_config_panel_state());
     }
 
     if (disk_conflict_) return error_resp(409, "disk_version_conflict");

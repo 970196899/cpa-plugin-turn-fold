@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "gpt_compat.hpp"
 
 namespace xctf {
 
@@ -40,6 +41,8 @@ struct PersistedState {
     int keep_turns = 40;
     int refresh_interval_seconds = 60;
     bool auto_enroll_enabled = true;
+    bool gpt_client_compat = true;
+    std::vector<GptIdentityReplacement> gpt_identity_replacements = default_gpt_identity_replacements();
     uint64_t entry_seq_high_water = 0;
     uint64_t auto_reopen_seq = 0;
     uint64_t records_clear_seq = 0;

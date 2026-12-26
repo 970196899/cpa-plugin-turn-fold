@@ -1769,7 +1769,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && meta->find("Name")->as_string() == u8"破除百限");
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.5.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.6.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
@@ -1785,6 +1785,7 @@ void test_rpc_register_and_reconfigure() {
     const JsonValue* caps = res->find("capabilities");
     CHECK(caps && caps->find("request_interceptor") && caps->find("request_interceptor")->as_bool());
     CHECK(caps && caps->find("response_stream_interceptor") && caps->find("response_stream_interceptor")->as_bool());
+    CHECK(caps && caps->find("response_interceptor") && caps->find("response_interceptor")->as_bool());
     CHECK(caps && caps->find("websocket_response_observer") && caps->find("websocket_response_observer")->as_bool());
     CHECK(caps && caps->find("request_interceptor_omit_body_before") &&
           caps->find("request_interceptor_omit_body_before")->as_bool());
@@ -2326,9 +2327,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.5.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.6.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.5.0.dll";
+    return "build\\xingchi-turn-fold-v0.6.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2424,7 +2425,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.5.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.6.0"));
     const auto* name = metadata ? metadata->find("Name") : nullptr;
     CHECK(name && name->is_string() && name->as_string() == u8"破除百限");
     int64_t schema = 0;
@@ -4237,7 +4238,7 @@ void test_management_routes_and_redaction() {
     JsonValue envelope;
     CHECK(json_parse(out, envelope));
     const auto* result = envelope.find("result");
-    CHECK(result && result->find("Routes") && result->find("Routes")->as_array().size() == 10);
+    CHECK(result && result->find("Routes") && result->find("Routes")->as_array().size() == 11);
     CHECK(result && result->find("Resources"));
     if (result && result->find("Resources")) {
         const auto& resources = result->find("Resources")->as_array();
@@ -5810,13 +5811,14 @@ struct ZeroConfigFixture {
     xctf::ProviderCatalog catalog;
     xctf::JsonValue host_models;
     std::mutex inputs_mu;
+    std::vector<std::string> host_logs;
     std::function<void()> before_disk_read, before_host_models;
     xctf::ClockFn clock;
     std::shared_ptr<xctf::HostBootContext> boot;
     std::unique_ptr<xctf::PluginCore> core;
 
     ZeroConfigFixture(std::string providers, const std::vector<std::string>& selected = {}, bool scoped = false,
-                      bool defer_start = false) {
+                      bool defer_start = false, int trigger_turns = 4, int keep_turns = 2) {
         using namespace xctf;
         char temp[MAX_PATH] = {};
         CHECK(GetTempPathA(MAX_PATH, temp) > 0);
@@ -5828,8 +5830,8 @@ struct ZeroConfigFixture {
         CHECK(!catalog.providers.empty());
         PersistedState state;
         state.imported = true;
-        state.trigger_turns = 4;
-        state.keep_turns = 2;
+        state.trigger_turns = trigger_turns;
+        state.keep_turns = keep_turns;
         if (!selected.empty()) {
             const auto& p = catalog.providers[0];
             FoldRule rule;
@@ -5871,7 +5873,7 @@ struct ZeroConfigFixture {
     }
     void start() {
         using namespace xctf;
-        core = std::make_unique<PluginCore>([this](std::string_view method, std::string_view, std::string& out) {
+        core = std::make_unique<PluginCore>([this](std::string_view method, std::string_view req, std::string& out) {
             if (method == "host.auth.models") {
                 std::function<void()> gate;
                 {
@@ -5881,6 +5883,10 @@ struct ZeroConfigFixture {
                 }
                 if (gate) gate();
             } else {
+                if (method == "host.log") {
+                    std::lock_guard<std::mutex> lock(inputs_mu);
+                    host_logs.emplace_back(req);
+                }
                 out = R"({"ok":true,"result":{}})";
             }
             return true;
@@ -5924,6 +5930,796 @@ struct ZeroConfigFixture {
         std::string out; CHECK_EQ(core->handle_call("request.complete", json_stringify(req), out), 0);
     }
 };
+
+xctf::JsonValue make_gpt_compat_body(std::string_view tool_name = "ToolSearch",
+                                     bool top_system_array = false) {
+    using namespace xctf;
+    JsonValue root = JsonValue::make_object();
+    root.set("model", JsonValue::make_string("gpt-6.3-astra"));
+    if (top_system_array) {
+        JsonValue system_blocks = JsonValue::make_array();
+        JsonValue system_text = JsonValue::make_object();
+        system_text.set("type", JsonValue::make_string("text"));
+        system_text.set("text", JsonValue::make_string(
+            "You are Claude Code, Anthropic's official CLI for Claude. Top array suffix."));
+        system_blocks.as_array().push_back(std::move(system_text));
+        root.set("system", std::move(system_blocks));
+    } else {
+        root.set("system", JsonValue::make_string(
+            "You are Claude Code, Anthropic's official CLI for Claude. Keep this suffix."));
+    }
+    JsonValue messages = JsonValue::make_array();
+    JsonValue system = JsonValue::make_object();
+    system.set("role", JsonValue::make_string("system"));
+    JsonValue system_blocks = JsonValue::make_array();
+    JsonValue system_text = JsonValue::make_object();
+    system_text.set("type", JsonValue::make_string("text"));
+    system_text.set("text", JsonValue::make_string(
+        "You are a Claude agent, built on Anthropic's Claude Agent SDK. System suffix."));
+    system_blocks.as_array().push_back(std::move(system_text));
+    system.set("content", std::move(system_blocks));
+    messages.as_array().push_back(std::move(system));
+    JsonValue developer = JsonValue::make_object();
+    developer.set("role", JsonValue::make_string("developer"));
+    JsonValue developer_blocks = JsonValue::make_array();
+    JsonValue developer_text = JsonValue::make_object();
+    developer_text.set("type", JsonValue::make_string("text"));
+    developer_text.set("text", JsonValue::make_string(
+        "You are an agent for Claude Code, Anthropic's official CLI for Claude. Developer suffix."));
+    developer_blocks.as_array().push_back(std::move(developer_text));
+    developer.set("content", std::move(developer_blocks));
+    messages.as_array().push_back(std::move(developer));
+    JsonValue user = JsonValue::make_object();
+    user.set("role", JsonValue::make_string("user"));
+    user.set("content", JsonValue::make_string(
+        "User says You are Claude Code, Anthropic's official CLI for Claude. ToolSearch must remain."));
+    messages.as_array().push_back(std::move(user));
+    JsonValue assistant = JsonValue::make_object();
+    assistant.set("role", JsonValue::make_string("assistant"));
+    JsonValue assistant_blocks = JsonValue::make_array();
+    JsonValue tool_use = JsonValue::make_object();
+    tool_use.set("type", JsonValue::make_string("tool_use"));
+    tool_use.set("id", JsonValue::make_string("toolu_gpt_1"));
+    tool_use.set("name", JsonValue::make_string(std::string(tool_name)));
+    tool_use.set("input", JsonValue::make_object());
+    assistant_blocks.as_array().push_back(std::move(tool_use));
+    JsonValue assistant_text = JsonValue::make_object();
+    assistant_text.set("type", JsonValue::make_string("text"));
+    assistant_text.set("text", JsonValue::make_string(
+        "Assistant says You are a Claude agent, built on Anthropic's Claude Agent SDK. ToolSearch must remain."));
+    assistant_blocks.as_array().push_back(std::move(assistant_text));
+    assistant.set("content", std::move(assistant_blocks));
+    messages.as_array().push_back(std::move(assistant));
+    JsonValue result_message = JsonValue::make_object();
+    result_message.set("role", JsonValue::make_string("user"));
+    JsonValue result_blocks = JsonValue::make_array();
+    JsonValue tool_result = JsonValue::make_object();
+    tool_result.set("type", JsonValue::make_string("tool_result"));
+    tool_result.set("tool_use_id", JsonValue::make_string("toolu_gpt_1"));
+    tool_result.set("content", JsonValue::make_string(
+        "Tool result says You are an agent for Claude Code, Anthropic's official CLI for Claude. ToolSearch must remain."));
+    result_blocks.as_array().push_back(std::move(tool_result));
+    result_message.set("content", std::move(result_blocks));
+    messages.as_array().push_back(std::move(result_message));
+    root.set("messages", std::move(messages));
+    JsonValue tools = JsonValue::make_array();
+    JsonValue tool = JsonValue::make_object();
+    tool.set("name", JsonValue::make_string(std::string(tool_name)));
+    tool.set("description", JsonValue::make_string(
+        "Tool description says You are Claude Code, Anthropic's official CLI for Claude. ToolSearch prose remains."));
+    tool.set("input_schema", JsonValue::make_object());
+    tools.as_array().push_back(std::move(tool));
+    root.set("tools", std::move(tools));
+    JsonValue choice = JsonValue::make_object();
+    choice.set("type", JsonValue::make_string("tool"));
+    choice.set("name", JsonValue::make_string(std::string(tool_name)));
+    root.set("tool_choice", std::move(choice));
+    return root;
+}
+
+std::string make_gpt_intercept_event(std::string_view request_id, std::string_view source,
+                                     std::string_view requested_model, std::string_view model,
+                                     std::string_view auth_id, std::string_view body,
+                                     bool stream = false) {
+    using namespace xctf;
+    JsonValue req = JsonValue::make_object();
+    req.set("RequestID", JsonValue::make_string(std::string(request_id)));
+    req.set("TraceID", JsonValue::make_string("gpt-compat-test"));
+    req.set("SourceFormat", JsonValue::make_string(std::string(source)));
+    req.set("ToFormat", JsonValue::make_string("codex"));
+    req.set("Model", JsonValue::make_string(std::string(model)));
+    req.set("RequestedModel", JsonValue::make_string(std::string(requested_model)));
+    req.set("Stream", JsonValue::make_bool(stream));
+    req.set("Body", JsonValue::make_string(base64_encode(body)));
+    JsonValue meta = JsonValue::make_object();
+    meta.set("selected_auth_index", JsonValue::make_string("gpt-compat"));
+    meta.set("selected_auth_id", JsonValue::make_string(std::string(auth_id)));
+    meta.set("request_path", JsonValue::make_string("/v1/messages"));
+    req.set("Metadata", std::move(meta));
+    req.set("host_callback_id", JsonValue::make_string("gpt-compat-callback"));
+    return json_stringify(req);
+}
+
+bool gpt_compat_callback_body(std::string_view envelope, std::string& out_body) {
+    using namespace xctf;
+    JsonValue env;
+    if (!json_parse(envelope, env) || !env.is_object()) return false;
+    const auto* result = env.find("result");
+    const auto* body = result && result->is_object() ? result->find("Body") : nullptr;
+    return body && body->is_string() && base64_decode(body->as_string(), out_body);
+}
+
+void check_gpt_request_passthrough(std::string_view envelope, std::string_view raw_body) {
+    using namespace xctf;
+    JsonValue env;
+    CHECK(json_parse(envelope, env));
+    CHECK(env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+    const auto* result = env.find("result");
+    CHECK(result && result->is_object());
+    const auto* body = result && result->is_object() ? result->find("Body") : nullptr;
+    if (body) {
+        std::string decoded;
+        CHECK(body->is_string() && base64_decode(body->as_string(), decoded));
+        CHECK_EQ(decoded, std::string(raw_body));
+    }
+}
+
+std::string make_gpt_response_event(std::string_view request_id, std::string_view body,
+                                    bool stream, int chunk_index = 0) {
+    using namespace xctf;
+    JsonValue req = JsonValue::make_object();
+    req.set("RequestID", JsonValue::make_string(std::string(request_id)));
+    req.set("Body", JsonValue::make_string(base64_encode(body)));
+    if (stream) req.set("ChunkIndex", JsonValue::make_int(chunk_index));
+    req.set("host_callback_id", JsonValue::make_string("gpt-response-callback"));
+    return json_stringify(req);
+}
+
+void send_gpt_request(ZeroConfigFixture& fixture, std::string_view request_id,
+                      std::string_view source, std::string_view requested_model,
+                      std::string_view execution_model, std::string_view auth_id,
+                      std::string_view body, std::string& out) {
+    using namespace xctf;
+    const auto before = make_gpt_intercept_event(request_id, source, requested_model,
+                                                 requested_model, auth_id, body, false);
+    const auto after = make_gpt_intercept_event(request_id, source, requested_model,
+                                                execution_model, auth_id, body, false);
+    CHECK_EQ(fixture.core->handle_call("request.intercept_before", before, out), 0);
+    CHECK_EQ(fixture.core->handle_call("request.intercept_after", after, out), 0);
+    JsonValue env;
+    CHECK(json_parse(out, env));
+    CHECK(env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+}
+
+bool wait_for_gpt_compat_ready(ZeroConfigFixture& fixture, std::string_view valid_auth_id,
+                               std::string_view requested_model, std::string_view execution_model,
+                               std::string_view raw_probe_body, int max_steps) {
+    using namespace xctf;
+    for (int step = 0; step < max_steps; ++step) {
+        const auto state = management_call(*fixture.core, "GET", "/state");
+        const auto* status = state.body.find("directory_status");
+        if (state.status == 200 && status && status->is_string() && status->as_string() == "ready") {
+            std::string out;
+            const std::string id = "gpt-ready-probe-" + std::to_string(step);
+            send_gpt_request(fixture, id, "claude", requested_model, execution_model,
+                             valid_auth_id, raw_probe_body, out);
+            std::string rewritten;
+            if (gpt_compat_callback_body(out, rewritten) && rewritten != raw_probe_body) return true;
+        }
+        Sleep(5);
+    }
+    CHECK(false);
+    return false;
+}
+
+void check_gpt_response_body(xctf::PluginCore& core, std::string_view request_id,
+                             std::string_view body, bool stream, int chunk_index = 0) {
+    using namespace xctf;
+    std::string out;
+    CHECK_EQ(core.handle_call(stream ? "response.intercept_stream_chunk" : "response.intercept_after",
+        make_gpt_response_event(request_id, body, stream, chunk_index), out), 0);
+    JsonValue env;
+    CHECK(json_parse(out, env));
+    CHECK(env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+    std::string decoded;
+    CHECK(gpt_compat_callback_body(out, decoded));
+    CHECK_EQ(decoded, std::string(body));
+}
+
+void check_gpt_response_passthrough(xctf::PluginCore& core, std::string_view request_id,
+                                    std::string_view body, bool stream = false) {
+    using namespace xctf;
+    std::string out;
+    const auto method = stream ? "response.intercept_stream_chunk" : "response.intercept_after";
+    CHECK_EQ(core.handle_call(method, make_gpt_response_event(request_id, body, stream), out), 0);
+    std::string decoded;
+    if (gpt_compat_callback_body(out, decoded)) CHECK_EQ(decoded, std::string(body));
+    else {
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+    }
+}
+
+void test_gpt_compat_request_response_rpc() {
+    using namespace xctf;
+    const std::string providers = R"(api-keys:
+  codex:
+    - name: "星驰API-Test"
+      base-url: https://api.xingchiapi.com/v1
+      models: [{name: gpt-6.3-astra, alias: gpt-route}, {name: gpt-6.3-astra-extra}, {name: claude-sonnet-4}]
+      keys: [{api-key: sk-gpt-compat-test}]
+    - name: "其他站点-Test"
+      base-url: https://api.other.test/v1
+      models: [{name: claude-sonnet-4}]
+      keys: [{api-key: sk-other-test}]
+)";
+    ZeroConfigFixture fixture(providers);
+    std::string out;
+    const std::string auth_id = fixture.auth(0);
+    const std::string raw = json_stringify(make_gpt_compat_body());
+    send_gpt_request(fixture, "gpt-main", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    std::string rewritten;
+    CHECK(gpt_compat_callback_body(out, rewritten));
+    JsonValue expected = make_gpt_compat_body("tool_search");
+    expected.set("system", JsonValue::make_string(
+        "You are Codex, OpenAI's official CLI for coding. Keep this suffix."));
+    auto& msgs = expected.find("messages")->as_array();
+    msgs[0].find("content")->as_array()[0].set("text", JsonValue::make_string(
+        "You are a Codex agent, built on OpenAI's Codex agent SDK. System suffix."));
+    msgs[1].find("content")->as_array()[0].set("text", JsonValue::make_string(
+        "You are an agent for Codex CLI, OpenAI's official coding CLI. Developer suffix."));
+    CHECK_EQ(rewritten, json_stringify(expected));
+    CHECK(rewritten.find("User says You are Claude Code, Anthropic's official CLI for Claude. ToolSearch must remain.") != std::string::npos);
+    CHECK(rewritten.find("Assistant says You are a Claude agent, built on Anthropic's Claude Agent SDK. ToolSearch must remain.") != std::string::npos);
+    CHECK(rewritten.find("Tool result says You are an agent for Claude Code, Anthropic's official CLI for Claude. ToolSearch must remain.") != std::string::npos);
+    CHECK(rewritten.find("Tool description says You are Claude Code, Anthropic's official CLI for Claude. ToolSearch prose remains.") != std::string::npos);
+
+    const std::string raw_array = json_stringify(make_gpt_compat_body("ToolSearch", true));
+    send_gpt_request(fixture, "gpt-top-system-array", "claude", "gpt-route", "gpt-6.3-astra",
+                     auth_id, raw_array, out);
+    CHECK(gpt_compat_callback_body(out, rewritten));
+    JsonValue expected_array = make_gpt_compat_body("tool_search", true);
+    expected_array.find("system")->as_array()[0].set("text", JsonValue::make_string(
+        "You are Codex, OpenAI's official CLI for coding. Top array suffix."));
+    auto& array_msgs = expected_array.find("messages")->as_array();
+    array_msgs[0].find("content")->as_array()[0].set("text", JsonValue::make_string(
+        "You are a Codex agent, built on OpenAI's Codex agent SDK. System suffix."));
+    array_msgs[1].find("content")->as_array()[0].set("text", JsonValue::make_string(
+        "You are an agent for Codex CLI, OpenAI's official coding CLI. Developer suffix."));
+    CHECK_EQ(rewritten, json_stringify(expected_array));
+
+    const std::string response = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"tool_search","input":{}}]})";
+    CHECK_EQ(fixture.core->handle_call("response.intercept_after",
+        make_gpt_response_event("gpt-main", response, false), out), 0);
+    std::string restored;
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
+    CHECK(restored.find("tool_search") == std::string::npos);
+
+    const std::string response_with_input = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"tool_search","input":{"name":"tool_search"}}]})";
+    CHECK_EQ(fixture.core->handle_call("response.intercept_after",
+        make_gpt_response_event("gpt-main", response_with_input, false), out), 0);
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
+    CHECK(restored.find(R"("input":{"name":"tool_search"})") != std::string::npos);
+
+    const std::string sse_response = R"SSE(event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"tool_search","input":{}}}
+
+)SSE";
+    CHECK_EQ(fixture.core->handle_call("response.intercept_stream_chunk",
+        make_gpt_response_event("gpt-main", sse_response, true), out), 0);
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK(restored.find("event: content_block_start\n") == 0);
+    CHECK(restored.find(R"("content_block":{"type":"tool_use","id":"t","name":"ToolSearch")") != std::string::npos);
+
+    CHECK_EQ(fixture.core->handle_call("response.intercept_stream_chunk",
+        make_gpt_response_event("gpt-main", response, true), out), 0);
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
+    const std::string old_name = R"({"type":"message","content":[{"type":"tool_use","name":"ToolSearch"}]})";
+    CHECK_EQ(fixture.core->handle_call("response.intercept_after",
+        make_gpt_response_event("gpt-main", old_name, false), out), 0);
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK_EQ(restored, old_name);
+
+    // The tool name alias must be request-scoped, including both adjacent split chunks.
+    const size_t logs_before_split = fixture.host_logs.size();
+    const std::string first_chunk = R"({"name":"tool_)";
+    const std::string second_chunk = R"(search"})";
+    check_gpt_response_body(*fixture.core, "gpt-main", first_chunk, true, 0);
+    CHECK_EQ(fixture.host_logs.size(), logs_before_split + 1);
+    std::string second_out;
+    CHECK_EQ(fixture.core->handle_call("response.intercept_stream_chunk",
+        make_gpt_response_event("gpt-main", second_chunk, true, 1), second_out), 0);
+    JsonValue second_env;
+    CHECK(json_parse(second_out, second_env));
+    CHECK(second_env.find("ok") && second_env.find("ok")->as_bool());
+    std::string second_decoded;
+    CHECK(gpt_compat_callback_body(second_out, second_decoded));
+    CHECK_EQ(second_decoded, second_chunk);
+    CHECK_EQ(fixture.host_logs.size(), logs_before_split + 2);
+
+    JsonValue colliding_root = make_gpt_compat_body("tool_search");
+    JsonValue colliding_tool = JsonValue::make_object();
+    colliding_tool.set("name", JsonValue::make_string("ToolSearch"));
+    colliding_tool.set("description", JsonValue::make_string("legacy"));
+    colliding_tool.set("input_schema", JsonValue::make_object());
+    colliding_root.find("tools")->as_array().push_back(std::move(colliding_tool));
+    const auto colliding = json_stringify(colliding_root);
+    send_gpt_request(fixture, "gpt-collision", "claude", "gpt-route", "gpt-6.3-astra", auth_id, colliding, out);
+    std::string fallback;
+    CHECK(gpt_compat_callback_body(out, fallback));
+    JsonValue expected_backup = colliding_root;
+    expected_backup.set("system", JsonValue::make_string(
+        "You are Codex, OpenAI's official CLI for coding. Keep this suffix."));
+    auto& backup_msgs = expected_backup.find("messages")->as_array();
+    backup_msgs[0].find("content")->as_array()[0].set("text", JsonValue::make_string(
+        "You are a Codex agent, built on OpenAI's Codex agent SDK. System suffix."));
+    backup_msgs[1].find("content")->as_array()[0].set("text", JsonValue::make_string(
+        "You are an agent for Codex CLI, OpenAI's official coding CLI. Developer suffix."));
+    for (auto& tool : expected_backup.find("tools")->as_array()) {
+        if (tool.find("name") && tool.find("name")->is_string() && tool.find("name")->as_string() == "ToolSearch")
+            tool.set("name", JsonValue::make_string("cpa_tool_search"));
+    }
+    CHECK_EQ(fallback, json_stringify(expected_backup));
+    const std::string backup_response = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"cpa_tool_search","input":{}}]})";
+    CHECK_EQ(fixture.core->handle_call("response.intercept_after",
+        make_gpt_response_event("gpt-collision", backup_response, false), out), 0);
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
+    CHECK_EQ(fixture.core->handle_call("response.intercept_stream_chunk",
+        make_gpt_response_event("gpt-collision", backup_response, true), out), 0);
+    CHECK(gpt_compat_callback_body(out, restored));
+    CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
+    JsonValue double_collision_root = make_gpt_compat_body("cpa_tool_search");
+    JsonValue occupied_primary = JsonValue::make_object();
+    occupied_primary.set("name", JsonValue::make_string("tool_search"));
+    occupied_primary.set("description", JsonValue::make_string("occupied"));
+    occupied_primary.set("input_schema", JsonValue::make_object());
+    double_collision_root.find("tools")->as_array().push_back(std::move(occupied_primary));
+    JsonValue legacy_tool = JsonValue::make_object();
+    legacy_tool.set("name", JsonValue::make_string("ToolSearch"));
+    legacy_tool.set("description", JsonValue::make_string("legacy"));
+    legacy_tool.set("input_schema", JsonValue::make_object());
+    double_collision_root.find("tools")->as_array().push_back(std::move(legacy_tool));
+    const std::string with_both_collisions = json_stringify(double_collision_root);
+    const size_t logs_before_double = fixture.host_logs.size();
+    send_gpt_request(fixture, "gpt-double-collision", "claude", "gpt-route", "gpt-6.3-astra", auth_id,
+                     with_both_collisions, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    CHECK_EQ(fallback, with_both_collisions);
+    CHECK_EQ(fixture.host_logs.size(), logs_before_double + 1);
+    if (fixture.host_logs.size() > logs_before_double) {
+        const auto& log = fixture.host_logs.back();
+        CHECK(log.find(with_both_collisions) == std::string::npos);
+        CHECK(log.find(base64_encode(with_both_collisions)) == std::string::npos);
+    }
+
+    // Matching gates: provider identity, resolved gpt model, and Claude source are all required.
+    const std::string other_auth = fixture.catalog.providers[1].credentials[0].auth_id;
+    send_gpt_request(fixture, "gpt-other-provider", "claude", "gpt-route", "gpt-6.3-astra", other_auth, raw, out);
+    CHECK(!gpt_compat_callback_body(out, fallback));
+    check_gpt_request_passthrough(out, raw);
+    send_gpt_request(fixture, "gpt-extra-model", "claude", "gpt-6.3-astra-extra", "gpt-6.3-astra-extra", auth_id, raw, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    CHECK(fallback.find(R"("name":"tool_search")") != std::string::npos);
+    send_gpt_request(fixture, "gpt-non-gpt-model", "claude", "claude-sonnet-4", "claude-sonnet-4", auth_id, raw, out);
+    CHECK(!gpt_compat_callback_body(out, fallback));
+    check_gpt_request_passthrough(out, raw);
+    send_gpt_request(fixture, "gpt-other-format", "openai", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    CHECK(!gpt_compat_callback_body(out, fallback));
+    check_gpt_request_passthrough(out, raw);
+    {
+        const std::string legacy_provider = R"(codex-api-key:
+  - name: "星驰API-Legacy"
+    base-url: https://api.xingchiapi.com/v1
+    models: [{name: gpt-6.3-astra}]
+    keys: [{api-key: sk-gpt-compat-legacy}]
+)";
+        ZeroConfigFixture legacy(legacy_provider);
+        send_gpt_request(legacy, "gpt-legacy-codex", "claude", "gpt-6.3-astra",
+                         "gpt-6.3-astra", legacy.auth(), raw, out);
+        CHECK(!gpt_compat_callback_body(out, fallback));
+        check_gpt_request_passthrough(out, raw);
+    }
+
+    // A failed request transform is an atomic passthrough with a safe warning.
+    const std::string bad_json = R"({"system":")";
+    const size_t logs_before_bad = fixture.host_logs.size();
+    send_gpt_request(fixture, "gpt-bad-json", "claude", "gpt-route", "gpt-6.3-astra", auth_id,
+                     bad_json, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    CHECK_EQ(fallback, bad_json);
+    check_gpt_request_passthrough(out, bad_json);
+    CHECK_EQ(fixture.host_logs.size(), logs_before_bad + 1);
+    if (fixture.host_logs.size() > logs_before_bad) {
+        CHECK(fixture.host_logs.back().find(bad_json) == std::string::npos);
+        CHECK(fixture.host_logs.back().find(base64_encode(bad_json)) == std::string::npos);
+    }
+    const std::string bad_shape = R"({"messages":{}})";
+    const size_t logs_before_shape = fixture.host_logs.size();
+    send_gpt_request(fixture, "gpt-bad-shape", "claude", "gpt-route", "gpt-6.3-astra", auth_id,
+                     bad_shape, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    CHECK_EQ(fallback, bad_shape);
+    check_gpt_request_passthrough(out, bad_shape);
+    CHECK_EQ(fixture.host_logs.size(), logs_before_shape + 1);
+    if (fixture.host_logs.size() > logs_before_shape) {
+        CHECK(fixture.host_logs.back().find(bad_shape) == std::string::npos);
+        CHECK(fixture.host_logs.back().find(base64_encode(bad_shape)) == std::string::npos);
+    }
+
+    // A 95-turn request still folds first, then receives the same compatibility transform.
+    ZeroConfigFixture fold_fixture(providers, {"gpt-6.3-astra"}, true, false, 95, 40);
+    const std::string fold_auth_id = fold_fixture.auth();
+    JsonValue fold_input;
+    CHECK(json_parse(make_claude_tool_req(95), fold_input));
+    fold_input.set("system", JsonValue::make_string(
+        "You are Claude Code, Anthropic's official CLI for Claude."));
+    auto& fold_messages = fold_input.find("messages")->as_array();
+    auto& last_assistant = fold_messages[fold_messages.size() - 2].find("content")->as_array()[0];
+    last_assistant.set("name", JsonValue::make_string("ToolSearch"));
+    JsonValue fold_tools = JsonValue::make_array();
+    JsonValue fold_tool = JsonValue::make_object();
+    fold_tool.set("name", JsonValue::make_string("ToolSearch"));
+    fold_tools.as_array().push_back(std::move(fold_tool));
+    fold_input.set("tools", std::move(fold_tools));
+    JsonValue fold_choice = JsonValue::make_object();
+    fold_choice.set("type", JsonValue::make_string("tool"));
+    fold_choice.set("name", JsonValue::make_string("ToolSearch"));
+    fold_input.set("tool_choice", std::move(fold_choice));
+    const std::string fold_raw = json_stringify(fold_input);
+    PluginConfig default_fold;
+    const auto expected_fold = fold_request_body("claude", fold_raw, default_fold);
+    CHECK(expected_fold.status == FoldStatus::Folded);
+    JsonValue expected_fold_json;
+    CHECK(json_parse(expected_fold.body, expected_fold_json));
+    expected_fold_json.set("system", JsonValue::make_string(
+        "You are Codex, OpenAI's official CLI for coding."));
+    if (auto* tools = expected_fold_json.find("tools"); tools && tools->is_array()) {
+        for (auto& tool : tools->as_array()) {
+            if (tool.find("name") && tool.find("name")->is_string() && tool.find("name")->as_string() == "ToolSearch")
+                tool.set("name", JsonValue::make_string("tool_search"));
+        }
+    }
+    if (auto* choice = expected_fold_json.find("tool_choice"); choice && choice->is_object() &&
+        choice->find("name") && choice->find("name")->is_string() && choice->find("name")->as_string() == "ToolSearch")
+        choice->set("name", JsonValue::make_string("tool_search"));
+    if (auto* messages = expected_fold_json.find("messages"); messages && messages->is_array()) {
+        for (auto& message : messages->as_array()) {
+            auto* content = message.find("content");
+            if (!content || !content->is_array()) continue;
+            for (auto& block : content->as_array()) {
+                if (block.find("type") && block.find("type")->is_string() &&
+                    block.find("type")->as_string() == "tool_use" && block.find("name") &&
+                    block.find("name")->is_string() && block.find("name")->as_string() == "ToolSearch")
+                    block.set("name", JsonValue::make_string("tool_search"));
+            }
+        }
+    }
+    send_gpt_request(fold_fixture, "gpt-folded", "claude", "gpt-route", "gpt-6.3-astra",
+                     fold_auth_id, fold_raw, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    CHECK_EQ(fallback, json_stringify(expected_fold_json));
+
+    JsonValue conflict_95 = make_gpt_compat_body("ToolSearch");
+    conflict_95.set("messages", fold_input.find("messages") ? *fold_input.find("messages") : JsonValue::make_array());
+    JsonValue conflict_tools = JsonValue::make_array();
+    for (const char* name : {"ToolSearch", "tool_search", "cpa_tool_search"}) {
+        JsonValue tool = JsonValue::make_object();
+        tool.set("name", JsonValue::make_string(name));
+        tool.set("description", JsonValue::make_string("conflict"));
+        tool.set("input_schema", JsonValue::make_object());
+        conflict_tools.as_array().push_back(std::move(tool));
+    }
+    conflict_95.set("tools", std::move(conflict_tools));
+    const std::string conflict_raw_95 = json_stringify(conflict_95);
+    const size_t conflict_logs_before = fold_fixture.host_logs.size();
+    send_gpt_request(fold_fixture, "gpt-fold-double-conflict", "claude", "gpt-route", "gpt-6.3-astra",
+                     fold_auth_id, conflict_raw_95, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    CHECK_EQ(fallback, conflict_raw_95);
+    CHECK_EQ(fold_fixture.host_logs.size(), conflict_logs_before + 1);
+    if (fold_fixture.host_logs.size() > conflict_logs_before) {
+        CHECK(fold_fixture.host_logs.back().find(conflict_raw_95) == std::string::npos);
+        CHECK(fold_fixture.host_logs.back().find(base64_encode(conflict_raw_95)) == std::string::npos);
+    }
+
+    // 兼容改写不应使未选中折叠的请求漏记原有“疑似轮数限制”。
+    {
+        ZeroConfigFixture probe_fixture(providers);
+        for (const int turns : {3, 4}) {
+            JsonValue probe_request;
+            CHECK(json_parse(make_claude_tool_req(turns), probe_request));
+            probe_request.set("system", JsonValue::make_string(
+                "You are Claude Code, Anthropic's official CLI for Claude."));
+            const std::string probe_id = "gpt-turn-probe-" + std::to_string(turns);
+            send_gpt_request(probe_fixture, probe_id, "claude", "gpt-route", "gpt-6.3-astra",
+                             probe_fixture.auth(), json_stringify(probe_request), out);
+            std::string probe_body;
+            CHECK(gpt_compat_callback_body(out, probe_body));
+            CHECK_EQ(count_claude_assistant_turns(probe_body), turns);
+            JsonValue terminal = JsonValue::make_object();
+            terminal.set("RequestID", JsonValue::make_string(probe_id));
+            terminal.set("Outcome", JsonValue::make_string("failed"));
+            terminal.set("StatusCode", JsonValue::make_int(400));
+            terminal.set("Error", JsonValue::make_string("invalid upstream request"));
+            CHECK_EQ(probe_fixture.core->handle_call("request.complete", json_stringify(terminal), out), 0);
+            const auto view = management_call(*probe_fixture.core, "GET", "/state");
+            const auto* records = view.body.find("records");
+            CHECK(records && records->is_array());
+            if (records && records->is_array()) {
+                CHECK_EQ(records->as_array().size(), turns < 4 ? size_t(0) : size_t(1));
+                if (!records->as_array().empty()) {
+                    const auto* label = records->as_array()[0].find("status_label");
+                    CHECK(label && label->is_string() &&
+                          label->as_string() == u8"疑似轮数限制，未自动开启");
+                }
+            }
+            CHECK(view.body.find("rules") && view.body.find("rules")->as_array().empty());
+        }
+    }
+
+    // Retry, request-id separation, completion, reconfigure, and shutdown cannot reuse an alias.
+    send_gpt_request(fixture, "gpt-retry", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    send_gpt_request(fixture, "gpt-retry", "claude", "claude-sonnet-4", "claude-sonnet-4", auth_id, raw, out);
+    check_gpt_response_passthrough(*fixture.core, "gpt-retry", response);
+    send_gpt_request(fixture, "gpt-model-retry", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    send_gpt_request(fixture, "gpt-model-retry", "claude", "gpt-6.3-astra-extra", "gpt-6.3-astra-extra", auth_id, raw, out);
+    check_gpt_response_body(*fixture.core, "gpt-model-retry", old_name, false);
+    send_gpt_request(fixture, "gpt-other-id", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    check_gpt_response_passthrough(*fixture.core, "gpt-no-alias", response);
+    send_gpt_request(fixture, "gpt-complete", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    JsonValue complete = JsonValue::make_object();
+    complete.set("RequestID", JsonValue::make_string("gpt-complete"));
+    complete.set("Outcome", JsonValue::make_string("success"));
+    CHECK_EQ(fixture.core->handle_call("request.complete", json_stringify(complete), out), 0);
+    check_gpt_response_passthrough(*fixture.core, "gpt-complete", response);
+    send_gpt_request(fixture, "gpt-reconfigure", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    CHECK_EQ(fixture.core->handle_call("plugin.reconfigure",
+        "{\"schema_version\":7,\"config_yaml\":\"" + base64_encode(fixture.plugin) + "\"}", out), 0);
+    check_gpt_response_passthrough(*fixture.core, "gpt-reconfigure", response);
+    send_gpt_request(fixture, "gpt-quiesce", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    CHECK_EQ(fixture.core->handle_call("plugin.quiesce", "{}", out), 0);
+    check_gpt_response_passthrough(*fixture.core, "gpt-quiesce", response);
+    fixture.core->shutdown();
+    fixture.core.reset();
+    fixture.start();
+    CHECK(wait_for_gpt_compat_ready(fixture, fixture.auth(), "gpt-route", "gpt-6.3-astra", raw, 200));
+    send_gpt_request(fixture, "gpt-after-quiesce", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    CHECK(gpt_compat_callback_body(out, fallback));
+    send_gpt_request(fixture, "gpt-shutdown", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
+    fixture.core->shutdown();
+    check_gpt_response_passthrough(*fixture.core, "gpt-shutdown", response);
+}
+
+void test_gpt_compat_nonstream_response_failure_passthrough() {
+    using namespace xctf;
+    const std::string providers = R"(api-keys:
+  codex:
+    - name: "星驰API-Test"
+      base-url: https://api.xingchiapi.com/v1
+      models: [{name: gpt-6.3-astra, alias: gpt-route}, {name: claude-sonnet-4}]
+      keys: [{api-key: sk-gpt-compat-test}]
+)";
+    ZeroConfigFixture fixture(providers);
+    const std::string request_body = json_stringify(make_gpt_compat_body());
+    std::string out;
+    send_gpt_request(fixture, "gpt-nonstream-failure", "claude", "gpt-route", "gpt-6.3-astra",
+                     fixture.auth(), request_body, out);
+    const std::vector<std::string> bad_responses = {
+        R"({"type":"message","content":[{"type":"tool_use","name":"tool_search","debug":"__response_body_secret__"})",
+        R"({"type":"message","content":{"type":"tool_use","name":"tool_search","debug":"__response_body_secret__"}})"
+    };
+    const std::string marker = "__response_body_secret__";
+    for (size_t i = 0; i < bad_responses.size(); ++i) {
+        const std::string& raw_body = bad_responses[i];
+        const size_t logs_before = fixture.host_logs.size();
+        CHECK_EQ(fixture.core->handle_call("response.intercept_after",
+            make_gpt_response_event("gpt-nonstream-failure", raw_body, false), out), 0);
+        JsonValue env;
+        CHECK(json_parse(out, env));
+        CHECK(env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+        std::string decoded;
+        CHECK(gpt_compat_callback_body(out, decoded));
+        CHECK_EQ(decoded, raw_body);
+        CHECK_EQ(fixture.host_logs.size(), logs_before + 1);
+        if (fixture.host_logs.size() > logs_before) {
+            const auto& log = fixture.host_logs.back();
+            CHECK(log.find("warn") != std::string::npos);
+            CHECK(log.find(raw_body) == std::string::npos);
+            CHECK(log.find(marker) == std::string::npos);
+            CHECK(log.find(base64_encode(raw_body)) == std::string::npos);
+        }
+    }
+}
+
+void test_gpt_compat_settings_persistence_and_failure() {
+    using namespace xctf;
+    PersistedState defaults;
+    CHECK_EQ(defaults.state_version, uint32_t(1));
+    const std::string serialized_default = serialize_persisted_state(defaults);
+    JsonValue serialized_json;
+    CHECK(json_parse(serialized_default, serialized_json));
+    CHECK(serialized_json.find("gpt_client_compat") && serialized_json.find("gpt_client_compat")->as_bool());
+    CHECK(serialized_json.find("gpt_identity_replacements") &&
+          serialized_json.find("gpt_identity_replacements")->as_array().size() == size_t(3));
+    JsonValue legacy_json = serialized_json;
+    legacy_json.as_object().erase(std::remove_if(legacy_json.as_object().begin(), legacy_json.as_object().end(),
+        [](const auto& kv) { return kv.first == "gpt_client_compat" || kv.first == "gpt_identity_replacements"; }),
+        legacy_json.as_object().end());
+    PersistedState legacy_loaded;
+    bool unsupported = false;
+    CHECK(deserialize_persisted_state(json_stringify(legacy_json), legacy_loaded, unsupported));
+    CHECK(legacy_loaded.gpt_client_compat);
+    CHECK_EQ(legacy_loaded.gpt_identity_replacements.size(), size_t(3));
+    PersistedState custom_state;
+    custom_state.gpt_client_compat = false;
+    custom_state.gpt_identity_replacements = {{"custom", ""}};
+    PersistedState custom_loaded;
+    CHECK(deserialize_persisted_state(serialize_persisted_state(custom_state), custom_loaded, unsupported));
+    CHECK_EQ(custom_loaded.state_version, uint32_t(1));
+    CHECK(!custom_loaded.gpt_client_compat);
+    CHECK_EQ(custom_loaded.gpt_identity_replacements.size(), size_t(1));
+    CHECK_EQ(custom_loaded.gpt_identity_replacements[0].replacement, std::string(""));
+
+    const std::string providers = R"(api-keys:
+  codex:
+    - name: "星驰API-Settings-Test"
+      base-url: https://api.xingchiapi.com/v1
+      models: [{name: gpt-6.3-astra, alias: gpt-route}, {name: claude-sonnet-4}]
+      keys: [{api-key: sk-gpt-settings-test}]
+)";
+    ZeroConfigFixture fixture(providers);
+    const std::string auth_id = fixture.auth();
+    auto get_state = [&]() { return management_call(*fixture.core, "GET", "/state").body; };
+    auto put_compat = [&](const JsonValue& update) {
+        return management_call(*fixture.core, "PUT", "/gpt-compat", &update);
+    };
+    auto check_empty_replacements = [&]() {
+        const JsonValue current = get_state();
+        const auto* table = current.find("gpt_identity_replacements");
+        CHECK(table && table->is_array());
+        if (table && table->is_array()) CHECK(table->as_array().empty());
+    };
+    auto update_from_state = [&](const JsonValue& state) {
+        JsonValue update = JsonValue::make_object();
+        update.set("ui_revision", *state.find("ui_revision"));
+        return update;
+    };
+    JsonValue state = get_state();
+    CHECK(state.find("gpt_client_compat") && state.find("gpt_client_compat")->as_bool());
+    CHECK(state.find("gpt_identity_replacements") &&
+          state.find("gpt_identity_replacements")->as_array().size() == size_t(3));
+
+    std::string out;
+    const std::string body = json_stringify(make_gpt_compat_body());
+    JsonValue update = update_from_state(state);
+    update.set("gpt_client_compat", JsonValue::make_bool(false));
+    CHECK_EQ(put_compat(update).status, 200);
+    send_gpt_request(fixture, "settings-disabled", "claude", "gpt-route", "gpt-6.3-astra", auth_id, body, out);
+    check_gpt_request_passthrough(out, body);
+
+    state = get_state();
+    update = update_from_state(state);
+    update.set("gpt_client_compat", JsonValue::make_bool(true));
+    CHECK_EQ(put_compat(update).status, 200);
+    send_gpt_request(fixture, "settings-enabled", "claude", "gpt-route", "gpt-6.3-astra", auth_id, body, out);
+    std::string decoded;
+    CHECK(gpt_compat_callback_body(out, decoded));
+    CHECK(decoded.find("tool_search") != std::string::npos);
+
+    JsonValue replacement = JsonValue::make_object();
+    replacement.set("original", JsonValue::make_string(
+        "You are Claude Code, Anthropic's official CLI for Claude."));
+    replacement.set("replacement", JsonValue::make_string("__gpt_compat_custom_probe__"));
+    JsonValue replacements = JsonValue::make_array();
+    replacements.as_array().push_back(replacement);
+    state = get_state();
+    update = update_from_state(state);
+    update.set("gpt_identity_replacements", replacements);
+    CHECK_EQ(put_compat(update).status, 200);
+    send_gpt_request(fixture, "settings-custom", "claude", "gpt-route", "gpt-6.3-astra", auth_id, body, out);
+    CHECK(gpt_compat_callback_body(out, decoded));
+    JsonValue custom_request;
+    CHECK(json_parse(decoded, custom_request));
+    CHECK(custom_request.find("system") && custom_request.find("system")->is_string());
+    if (custom_request.find("system") && custom_request.find("system")->is_string()) {
+        CHECK(custom_request.find("system")->as_string().find("__gpt_compat_custom_probe__") != std::string::npos);
+        CHECK(custom_request.find("system")->as_string().find(
+            "You are Claude Code, Anthropic's official CLI for Claude.") == std::string::npos);
+    }
+    CHECK(decoded.find("User says You are Claude Code, Anthropic's official CLI for Claude.") != std::string::npos);
+
+    state = get_state();
+    update = update_from_state(state);
+    JsonValue empty = JsonValue::make_array();
+    update.set("gpt_identity_replacements", empty);
+    CHECK_EQ(put_compat(update).status, 200);
+    PersistedState disk_state;
+    std::string state_path, path_error;
+    CHECK(resolve_state_file_path("", fixture.dir, state_path, path_error));
+    CHECK(load_state_file(state_path, disk_state, path_error) == StateLoadOutcome::Ok);
+    CHECK(disk_state.gpt_identity_replacements.empty());
+
+    state = get_state();
+    update = update_from_state(state);
+    JsonValue invalid = JsonValue::make_array();
+    JsonValue empty_original = JsonValue::make_object();
+    empty_original.set("original", JsonValue::make_string(""));
+    empty_original.set("replacement", JsonValue::make_string("x"));
+    invalid.as_array().push_back(std::move(empty_original));
+    update.set("gpt_identity_replacements", invalid);
+    CHECK_EQ(put_compat(update).status, 400);
+    check_empty_replacements();
+
+    state = get_state();
+    update = update_from_state(state);
+    JsonValue duplicate = JsonValue::make_array();
+    duplicate.as_array().push_back(replacement);
+    duplicate.as_array().push_back(replacement);
+    update.set("gpt_identity_replacements", std::move(duplicate));
+    CHECK_EQ(put_compat(update).status, 400);
+    check_empty_replacements();
+
+    state = get_state();
+    update = update_from_state(state);
+    update.set("gpt_client_compat", JsonValue::make_bool(false));
+    const std::string backup_path = state_path + ".task2-backup";
+    CHECK(MoveFileA(state_path.c_str(), backup_path.c_str()) != 0);
+    CHECK(CreateDirectoryA(state_path.c_str(), nullptr) != 0);
+    CHECK(put_compat(update).status >= 400);
+    const JsonValue state_after_save_failure = get_state();
+    const auto* compat_after_save_failure = state_after_save_failure.find("gpt_client_compat");
+    CHECK(compat_after_save_failure && compat_after_save_failure->is_bool() && compat_after_save_failure->as_bool());
+    CHECK(RemoveDirectoryA(state_path.c_str()) != 0);
+    CHECK(MoveFileA(backup_path.c_str(), state_path.c_str()) != 0);
+
+    state = get_state();
+    update = update_from_state(state);
+    update.set("gpt_client_compat", JsonValue::make_bool(false));
+    CHECK_EQ(put_compat(update).status, 200);
+    fixture.core->shutdown();
+    fixture.core.reset();
+    fixture.start();
+    state = get_state();
+    const auto* compat_after_restart = state.find("gpt_client_compat");
+    CHECK(compat_after_restart && compat_after_restart->is_bool() && !compat_after_restart->as_bool());
+    const auto* replacements_after_restart = state.find("gpt_identity_replacements");
+    CHECK(replacements_after_restart && replacements_after_restart->is_array() &&
+          replacements_after_restart->as_array().empty());
+    send_gpt_request(fixture, "settings-restart-disabled", "claude", "gpt-route", "gpt-6.3-astra", auth_id, body, out);
+    check_gpt_request_passthrough(out, body);
+
+    // An external CAS write must survive a stale compatibility-settings revision.
+    CHECK(load_state_file(state_path, disk_state, path_error) == StateLoadOutcome::Ok);
+    FoldRule rule_a; rule_a.id = "task2-rule-a"; rule_a.provider_key = "task2"; rule_a.models = {"m"};
+    FoldRule rule_b = rule_a; rule_b.id = "task2-rule-b";
+    disk_state.rules = {rule_a};
+    TriggerRecord record_a; record_a.id = "task2-record-a"; record_a.stable_key = "a";
+    TriggerRecord record_b = record_a; record_b.id = "task2-record-b"; record_b.stable_key = "b";
+    disk_state.records = {record_a};
+    uint64_t observed = 0;
+    CHECK(save_state_cas(state_path, disk_state.disk_version, disk_state, observed, path_error) == StateWriteOutcome::Ok);
+    const uint64_t concurrent_version = disk_state.disk_version;
+    disk_state.rules.push_back(rule_b);
+    disk_state.records.push_back(record_b);
+    CHECK(save_state_cas(state_path, concurrent_version, disk_state, observed, path_error) == StateWriteOutcome::Ok);
+    const auto stale_revision = get_state();
+    JsonValue stale_update = update_from_state(stale_revision);
+    stale_update.set("gpt_client_compat", JsonValue::make_bool(true));
+    CHECK_EQ(put_compat(stale_update).status, 409);
+    PersistedState after_conflict;
+    CHECK(load_state_file(state_path, after_conflict, path_error) == StateLoadOutcome::Ok);
+    CHECK_EQ(after_conflict.rules.size(), size_t(2));
+    CHECK_EQ(after_conflict.records.size(), size_t(2));
+    CHECK_EQ(after_conflict.rules[0].id, std::string("task2-rule-a"));
+    CHECK_EQ(after_conflict.rules[1].id, std::string("task2-rule-b"));
+    CHECK_EQ(after_conflict.records[0].id, std::string("task2-record-a"));
+    CHECK_EQ(after_conflict.records[1].id, std::string("task2-record-b"));
+}
 
 void test_zero_config_execution_name_and_enrollment() {
     using namespace xctf;
@@ -6905,6 +7701,8 @@ void test_panel_html_zero_config_and_auth_contract() {
              u8"已配置折叠的供应商", u8"修改模型", u8"删除", u8"自动收录",
              u8"修改生效模型", u8"折叠触发设置", u8"触发轮数", u8"保留轮数",
              u8"保存参数", u8"触发自动收录", u8"触发记录（最近 50 条）", u8"清空记录",
+             u8"插件版本 v0.6.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
+             u8"添加", u8"恢复默认", u8"保存兼容设置", u8"删除该句",
              u8"确认保存至磁盘", u8"刷新采用磁盘最新状态",
              u8"待选择供应商", u8"待选择模型", u8"供应商已失效", u8"模型已失效"}) {
         check(html.find(label) != std::string::npos, "panel missing required label", __FILE__, __LINE__, label);
@@ -6930,6 +7728,13 @@ void test_panel_html_zero_config_and_auth_contract() {
     CHECK(html.find("/v8/management/config.yaml") != std::string::npos);
     CHECK(html.find("/catalog-sync") != std::string::npos);
     CHECK(html.find("ui_revision") != std::string::npos);
+    CHECK(html.find("/gpt-compat") != std::string::npos);
+    CHECK(html.find("state.gpt_client_compat") != std::string::npos);
+    CHECK(html.find("state.gpt_identity_replacements") != std::string::npos);
+    CHECK(html.find("gpt-compat-toggle") != std::string::npos);
+    CHECK(html.find("gpt-replacements") != std::string::npos);
+    CHECK(html.find("setMsg") != std::string::npos);
+    CHECK(html.find("__gpt_compat_ui_custom_probe__") == std::string::npos);
 }
 
 void test_review_fixes_concurrency_and_invariants() {
@@ -7509,6 +8314,9 @@ int main(int argc, char* argv[]) {
         TEST_CASE(test_rpc_intercept_after_host_routing_and_cache),
         TEST_CASE(test_rpc_cache_invalidation_generation_interleaving),
         TEST_CASE(test_rpc_selected_auth_id_exact_match),
+        TEST_CASE(test_gpt_compat_request_response_rpc),
+        TEST_CASE(test_gpt_compat_nonstream_response_failure_passthrough),
+        TEST_CASE(test_gpt_compat_settings_persistence_and_failure),
         TEST_CASE(test_rpc_intercept_after_multi_format_and_error_fallback),
         TEST_CASE(test_rpc_bg_refresh_zero_traffic_and_lifecycle),
         TEST_CASE(test_rpc_bg_refresh_stalled_nonblocking_and_shutdown_cancel),

@@ -1042,7 +1042,7 @@ JsonValue management_registration() {
     for (const auto& route : {std::pair<const char*, const char*>{"GET", "/state"},
             {"POST", "/refresh"}, {"POST", "/catalog-sync"},
             {"POST", "/rules"}, {"PUT", "/rules"}, {"DELETE", "/rules"},
-            {"PUT", "/params"}, {"PUT", "/settings"},
+            {"PUT", "/params"}, {"PUT", "/settings"}, {"PUT", "/gpt-compat"},
             {"POST", "/records/clear"}, {"POST", "/state/confirm-recover"}}) {
         JsonValue row = JsonValue::make_object();
         row.set("Method", JsonValue::make_string(route.first));

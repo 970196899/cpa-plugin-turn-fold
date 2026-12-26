@@ -2299,6 +2299,7 @@ bool catalog_process_family(const YamlNode* seq, std::string_view family, bool v
         }
         ProviderEntry provider;
         provider.provider_type = std::string(family);
+        provider.from_api_keys_codex = family == "codex" && v8;
         if (!catalog_scalar(group, "name", provider.provider_name, err) ||
             !catalog_scalar(group, "base-url", provider.base_url, err) ||
             !catalog_scalar(group, "prefix", provider.prefix, err)) return false;
@@ -2419,6 +2420,7 @@ bool catalog_process_family(const YamlNode* seq, std::string_view family, bool v
                 }
             }
             credential.auth_id = ids.next(kind, parts);
+            credential.from_api_keys_codex = provider.from_api_keys_codex;
             provider.credentials.push_back(std::move(credential));
         }
         if (!removed) result.providers.push_back(std::move(provider));
