@@ -600,6 +600,15 @@ std::string serialize_persisted_state(const PersistedState& state) {
         replacements.as_array().push_back(std::move(item));
     }
     root.set("gpt_identity_replacements", std::move(replacements));
+    JsonValue compat_sites = JsonValue::make_array();
+    for (const auto& site : state.gpt_compat_sites) {
+        JsonValue item = JsonValue::make_object();
+        item.set("provider_key", JsonValue::make_string(site.provider_key));
+        item.set("provider_name", JsonValue::make_string(site.provider_name));
+        item.set("base_url", JsonValue::make_string(site.base_url));
+        compat_sites.as_array().push_back(std::move(item));
+    }
+    root.set("gpt_compat_sites", std::move(compat_sites));
     root.set("entry_seq_high_water", JsonValue::make_uint(state.entry_seq_high_water));
     root.set("auto_reopen_seq", JsonValue::make_uint(state.auto_reopen_seq));
     root.set("records_clear_seq", JsonValue::make_uint(state.records_clear_seq));
@@ -691,6 +700,31 @@ bool deserialize_persisted_state(std::string_view json_text,
             parsed.push_back({original->as_string(), replacement->as_string()});
         }
         st.gpt_identity_replacements = std::move(parsed);
+    }
+    if (const auto* sites = root.find("gpt_compat_sites")) {
+        if (!sites->is_array()) return false;
+        std::unordered_set<std::string> seen_keys;
+        std::vector<GptCompatSite> parsed;
+        parsed.reserve(sites->as_array().size());
+        for (const auto& item : sites->as_array()) {
+            if (!item.is_object()) return false;
+            const auto* key = item.find("provider_key");
+            const auto* name = item.find("provider_name");
+            const auto* base = item.find("base_url");
+            if (!key || !key->is_string() || key->as_string().empty() ||
+                !name || !name->is_string() || !base || !base->is_string() ||
+                !seen_keys.insert(key->as_string()).second) return false;
+            JsonValue identity;
+            if (!json_parse(key->as_string(), identity) || !identity.is_array() ||
+                identity.as_array().size() != size_t(4) ||
+                !std::all_of(identity.as_array().begin(), identity.as_array().end(),
+                    [](const JsonValue& field) { return field.is_string(); }) ||
+                identity.as_array()[0].as_string() != "codex" ||
+                identity.as_array()[2].as_string().empty() ||
+                json_stringify(identity) != key->as_string()) return false;
+            parsed.push_back({key->as_string(), name->as_string(), base->as_string()});
+        }
+        st.gpt_compat_sites = std::move(parsed);
     }
     if (root.find("entry_seq_high_water") && !parse_u64_field(root.find("entry_seq_high_water"), st.entry_seq_high_water)) return false;
     if (root.find("auto_reopen_seq") && !parse_u64_field(root.find("auto_reopen_seq"), st.auto_reopen_seq)) return false;

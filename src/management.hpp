@@ -119,6 +119,9 @@ bool resolve_enrollment_model(const ProviderCredential& credential, std::string_
 bool provider_model_available(const ProviderEntry& provider, std::string_view model);
 std::string public_provider_key(std::string_view key);
 std::string display_base_url(std::string_view url);
+bool manual_gpt_compat_site_matches(const ProviderCatalog& catalog,
+                                    const std::string& provider_key,
+                                    const std::string& auth_id);
 JsonValue management_registration();
 
 enum class SaveOutcome { NotWritten, Conflict, WrittenPending, Unknown, Applied };

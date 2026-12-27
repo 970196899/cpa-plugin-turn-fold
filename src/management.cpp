@@ -1036,6 +1036,22 @@ std::string display_base_url(std::string_view url) {
     return display;
 }
 
+bool manual_gpt_compat_site_matches(const ProviderCatalog& catalog,
+                                    const std::string& provider_key,
+                                    const std::string& auth_id) {
+    if (provider_key.empty() || auth_id.empty()) return false;
+    const auto by_key = catalog.by_key.find(provider_key);
+    if (by_key == catalog.by_key.end() || by_key->second >= catalog.providers.size()) return false;
+    const auto& provider = catalog.providers[by_key->second];
+    if (provider.provider_key != provider_key || provider.ambiguous || !provider.from_api_keys_codex) return false;
+    const auto owners = catalog.by_auth_id.find(auth_id);
+    if (owners == catalog.by_auth_id.end() || owners->second.size() != size_t(1) ||
+        owners->second.front() != by_key->second) return false;
+    return std::any_of(provider.credentials.begin(), provider.credentials.end(), [&](const ProviderCredential& credential) {
+        return credential.auth_id == auth_id && credential.from_api_keys_codex;
+    });
+}
+
 JsonValue management_registration() {
     JsonValue result = JsonValue::make_object();
     JsonValue routes = JsonValue::make_array();

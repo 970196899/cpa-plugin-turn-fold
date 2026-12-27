@@ -39,7 +39,7 @@ $CoreSources = @(
 $CoreList = $CoreSources -join " "
 $CommonFlags = "/nologo /std:c++17 /EHsc /O2 /MT /utf-8 /W4 /WX /I`"$Root\src`""
 
-$DllOut = Join-Path $BuildDir "xingchi-turn-fold-v0.6.0.dll"
+$DllOut = Join-Path $BuildDir "xingchi-turn-fold-v0.7.0.dll"
 if (-not $TestOnly) {
     $AbiPath = Join-Path $Root "src\plugin_abi.cpp"
     if (-not (Test-Path $AbiPath)) {

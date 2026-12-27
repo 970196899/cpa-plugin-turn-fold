@@ -32,6 +32,12 @@ struct TriggerRecord {
     uint64_t completed_seq = 0;
 };
 
+struct GptCompatSite {
+    std::string provider_key;
+    std::string provider_name;
+    std::string base_url;
+};
+
 struct PersistedState {
     uint32_t state_version = kStateSchemaVersion;
     uint64_t disk_version = 0;
@@ -43,6 +49,7 @@ struct PersistedState {
     bool auto_enroll_enabled = true;
     bool gpt_client_compat = true;
     std::vector<GptIdentityReplacement> gpt_identity_replacements = default_gpt_identity_replacements();
+    std::vector<GptCompatSite> gpt_compat_sites;
     uint64_t entry_seq_high_water = 0;
     uint64_t auto_reopen_seq = 0;
     uint64_t records_clear_seq = 0;

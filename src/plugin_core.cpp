@@ -511,7 +511,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string(u8"破除百限"));
-    meta.set("Version", JsonValue::make_string("0.6.0"));
+    meta.set("Version", JsonValue::make_string("0.7.0"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
@@ -1315,10 +1315,17 @@ int PluginCore::handle_intercept_after(std::string_view request,
             const auto owners = catalog_.by_auth_id.find(auth_id);
             if (route != route_contexts_.end() && owners != catalog_.by_auth_id.end()) {
                 for (const auto owner : owners->second) {
+                    if (owner >= catalog_.providers.size()) continue;
                     const auto& provider = catalog_.providers[owner];
                     const std::string provider_prefix = u8"星驰API";
-                    if (provider.ambiguous || !provider.from_api_keys_codex ||
-                        provider.provider_name.compare(0, provider_prefix.size(), provider_prefix) != 0) continue;
+                    const bool built_in_site = !provider.ambiguous && provider.from_api_keys_codex &&
+                        provider.provider_name.compare(0, provider_prefix.size(), provider_prefix) == 0;
+                    const bool manual_site = zero_config_mode_ && state_loaded_ && catalog_ready_ &&
+                        !disk_conflict_ && lifecycle_valid_ && !shutdown_requested_ &&
+                        std::any_of(state_.gpt_compat_sites.begin(), state_.gpt_compat_sites.end(),
+                            [&](const GptCompatSite& site) { return site.provider_key == provider.provider_key; }) &&
+                        manual_gpt_compat_site_matches(catalog_, provider.provider_key, auth_id);
+                    if (!built_in_site && !manual_site) continue;
                     for (const auto& credential : provider.credentials) {
                         if (credential.auth_id != auth_id) continue;
                         std::string resolved;
@@ -1326,8 +1333,10 @@ int PluginCore::handle_intercept_after(std::string_view request,
                                                    model_value->as_string(), resolved) &&
                             resolved.rfind("gpt-", 0) == 0) {
                             compat_matched = true;
+                            break;
                         }
                     }
+                    if (compat_matched) break;
                 }
             }
         }
@@ -2104,6 +2113,45 @@ JsonValue PluginCore::zero_config_panel_state() const {
     }
     out.set("gpt_identity_replacements", std::move(gpt_replacements));
 
+    const bool identity_catalog_ready = catalog_ready_ && active_snapshot_ && active_snapshot_->ready &&
+        !restart_required_ && lifecycle_valid_ && !shutdown_requested_;
+    const bool gpt_catalog_ready = identity_catalog_ready && !disk_conflict_;
+    out.set("gpt_compat_catalog_ready", JsonValue::make_bool(gpt_catalog_ready));
+    if (auto* providers = out.find("providers"); providers && providers->is_array()) {
+        auto& rows = providers->as_array();
+        for (size_t i = 0; i < rows.size() && i < catalog_.providers.size(); ++i) {
+            const auto& provider = catalog_.providers[i];
+            rows[i].set("from_api_keys_codex", JsonValue::make_bool(provider.from_api_keys_codex));
+            const bool selectable = gpt_catalog_ready && std::any_of(provider.credentials.begin(), provider.credentials.end(),
+                [&](const ProviderCredential& credential) {
+                    return manual_gpt_compat_site_matches(catalog_, provider.provider_key, credential.auth_id);
+                });
+            rows[i].set("gpt_compat_selectable", JsonValue::make_bool(selectable));
+        }
+    }
+    JsonValue compat_sites = JsonValue::make_array();
+    for (const auto& site : state_.gpt_compat_sites) {
+        bool active = false;
+        if (identity_catalog_ready) {
+            const auto found = catalog_.by_key.find(site.provider_key);
+            if (found != catalog_.by_key.end() && found->second < catalog_.providers.size()) {
+                for (const auto& credential : catalog_.providers[found->second].credentials) {
+                    if (manual_gpt_compat_site_matches(catalog_, site.provider_key, credential.auth_id)) {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+        }
+        JsonValue item = JsonValue::make_object();
+        item.set("provider_key", JsonValue::make_string(public_provider_key(site.provider_key)));
+        item.set("provider_name", JsonValue::make_string(site.provider_name));
+        item.set("base_url", JsonValue::make_string(site.base_url));
+        item.set("status", JsonValue::make_string(active ? "active" : "invalid_provider"));
+        compat_sites.as_array().push_back(std::move(item));
+    }
+    out.set("gpt_compat_sites", std::move(compat_sites));
+
     JsonValue params = JsonValue::make_object();
     params.set("trigger_turns", JsonValue::make_int(state_.trigger_turns));
     params.set("keep_turns", JsonValue::make_int(state_.keep_turns));
@@ -2242,11 +2290,13 @@ int PluginCore::handle_zero_config_management(const std::string& method,
     std::string cur_rev;
     ProviderCatalog catalog_copy;
     bool ready = false;
+    bool gpt_catalog_ready = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         cur_rev = current_ui_revision_locked();
         catalog_copy = catalog_;
         ready = active_snapshot_ && active_snapshot_->ready && !restart_required_;
+        gpt_catalog_ready = catalog_ready_ && ready && !disk_conflict_ && lifecycle_valid_ && !shutdown_requested_;
     }
     if (rev_v->as_string() != cur_rev) {
         return error_resp(409, "stale_ui_revision");
@@ -2381,7 +2431,8 @@ int PluginCore::handle_zero_config_management(const std::string& method,
     if (method == "PUT" && path == "/gpt-compat") {
         const auto* compat_value = input.find("gpt_client_compat");
         const auto* replacements_value = input.find("gpt_identity_replacements");
-        if (!compat_value && !replacements_value) return error_resp(400, u8"缺少兼容设置");
+        const auto* sites_value = input.find("gpt_compat_sites");
+        if (!compat_value && !replacements_value && !sites_value) return error_resp(400, u8"缺少兼容设置");
         if (compat_value && !compat_value->is_bool()) return error_resp(400, u8"兼容开关必须是布尔值");
         std::vector<GptIdentityReplacement> replacements;
         if (replacements_value) {
@@ -2398,6 +2449,17 @@ int PluginCore::handle_zero_config_management(const std::string& method,
                 replacements.push_back({original->as_string(), replacement->as_string()});
             }
         }
+        std::vector<std::string> requested_site_keys;
+        if (sites_value) {
+            if (!sites_value->is_array()) return error_resp(400, u8"手动站点名单必须是数组");
+            std::unordered_set<std::string> seen;
+            requested_site_keys.reserve(sites_value->as_array().size());
+            for (const auto& item : sites_value->as_array()) {
+                if (!item.is_string() || item.as_string().empty() || !seen.insert(item.as_string()).second)
+                    return error_resp(400, u8"手动站点身份无效或重复");
+                requested_site_keys.push_back(item.as_string());
+            }
+        }
         if (disk_conflict_) return error_resp(409, "disk_version_conflict");
         PersistedState next;
         {
@@ -2406,6 +2468,39 @@ int PluginCore::handle_zero_config_management(const std::string& method,
         }
         if (compat_value) next.gpt_client_compat = compat_value->as_bool();
         if (replacements_value) next.gpt_identity_replacements = std::move(replacements);
+        if (sites_value) {
+            const auto previous_sites = next.gpt_compat_sites;
+            std::vector<GptCompatSite> next_sites;
+            next_sites.reserve(requested_site_keys.size());
+            for (const auto& public_key : requested_site_keys) {
+                const auto old = std::find_if(previous_sites.begin(), previous_sites.end(), [&](const GptCompatSite& site) {
+                    return public_provider_key(site.provider_key) == public_key;
+                });
+                if (old != previous_sites.end()) {
+                    next_sites.push_back(*old);
+                    continue;
+                }
+                const ProviderEntry* selected = nullptr;
+                for (const auto& provider : catalog_copy.providers) {
+                    if (public_provider_key(provider.provider_key) == public_key) {
+                        selected = &provider;
+                        break;
+                    }
+                }
+                if (!selected) return error_resp(400, u8"手动站点不在当前目录中");
+                if (!gpt_catalog_ready) return error_resp(409, u8"供应商目录尚未就绪，不能新增手动站点");
+                bool valid = false;
+                for (const auto& credential : selected->credentials) {
+                    if (manual_gpt_compat_site_matches(catalog_copy, selected->provider_key, credential.auth_id)) {
+                        valid = true;
+                        break;
+                    }
+                }
+                if (!valid) return error_resp(400, u8"手动站点必须是唯一且有效的 Codex 供应商");
+                next_sites.push_back({selected->provider_key, selected->provider_name, display_base_url(selected->base_url)});
+            }
+            next.gpt_compat_sites = std::move(next_sites);
+        }
         if (state_file_path_.empty()) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2454,7 +2549,7 @@ int PluginCore::handle_zero_config_management(const std::string& method,
             save_warning_ = handover_failed_pending ? u8"设置已落盘但换库交接映射未更新，请重新确认" : std::string();
             state_ = std::move(next);
             ui_revision_counter_ = next_ui;
-            rebuild_active_snapshot_locked();
+            if (!sites_value || compat_value || replacements_value) rebuild_active_snapshot_locked();
         }
         return response(handover_failed_pending ? 500 : 200, zero_config_panel_state());
     }

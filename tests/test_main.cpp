@@ -1769,7 +1769,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && meta->find("Name")->as_string() == u8"破除百限");
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.6.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.7.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
@@ -2327,9 +2327,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.6.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.7.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.6.0.dll";
+    return "build\\xingchi-turn-fold-v0.7.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2425,7 +2425,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.6.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.7.0"));
     const auto* name = metadata ? metadata->find("Name") : nullptr;
     CHECK(name && name->is_string() && name->as_string() == u8"破除百限");
     int64_t schema = 0;
@@ -6462,6 +6462,280 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
         }
     }
 
+    // 手动站点使用自己的请求和回程，不能借内置星驰的成功代替验收。
+    {
+        const auto group = [](const std::string& name, const std::string& url,
+                              const std::string& prefix, const std::string& secret, const std::string& alias) {
+            return "    - name: " + json_stringify(JsonValue::make_string(name)) +
+                "\n      base-url: " + url + "\n      prefix: " + json_stringify(JsonValue::make_string(prefix)) +
+                "\n      models: [{name: gpt-6.3-astra, alias: " + alias +
+                "}, {name: claude-sonnet-4}]\n      keys: [{api-key: " + secret + "}]\n";
+        };
+        const std::string a_group = group("KeyRuo", "https://keyruo.test/v1", "", "manual-a", "route-a");
+        const std::string others = group("OmniAi", "https://omniai.test/v1", "", "manual-b", "route-b") +
+            group("Extra", "https://extra.test/v1", "", "manual-c", "route-c") +
+            group(u8"星驰API-Manual-Control", "https://xingchi.test/v1", "", "manual-x", "route-x");
+        const std::string original_yaml = "api-keys:\n  codex:\n" + a_group + others;
+        ZeroConfigFixture f(original_yaml, {}, false, false, 95, 40);
+        auto state_now = [&] { return management_call(*f.core, "GET", "/state").body; };
+        auto revision_update = [&] {
+            auto value = JsonValue::make_object();
+            const auto view = state_now();
+            if (const auto* revision = view.find("ui_revision")) value.set("ui_revision", *revision);
+            return value;
+        };
+        auto save_sites = [&](const std::vector<std::string>& keys) {
+            auto value = revision_update();
+            auto array = JsonValue::make_array();
+            for (const auto& key : keys) array.as_array().push_back(JsonValue::make_string(key));
+            value.set("gpt_compat_sites", std::move(array));
+            return management_call(*f.core, "PUT", "/gpt-compat", &value);
+        };
+        auto provider_named = [&](const std::string& name) -> const ProviderEntry* {
+            for (const auto& provider : f.catalog.providers) if (provider.provider_name == name) return &provider;
+            return nullptr;
+        };
+        const auto* original_a = provider_named("KeyRuo");
+        const auto* original_b = provider_named("OmniAi");
+        const auto* original_c = provider_named("Extra");
+        CHECK(original_a && original_b && original_c);
+        if (!original_a || !original_b || !original_c || original_a->credentials.empty()) return;
+        const std::string a_key = public_provider_key(original_a->provider_key);
+        const std::string b_key = public_provider_key(original_b->provider_key);
+        const std::string c_key = public_provider_key(original_c->provider_key);
+        const std::string old_auth = original_a->credentials.front().auth_id;
+        const JsonValue original_replacements = *state_now().find("gpt_identity_replacements");
+        unsigned request_seq = 0;
+        auto send_for = [&](const std::string& name, bool should_rewrite, std::string request_body = std::string()) {
+            const auto* provider = provider_named(name);
+            CHECK(provider && !provider->credentials.empty());
+            if (!provider || provider->credentials.empty()) return;
+            const auto& credential = provider->credentials.front();
+            const std::string route = credential.prefix.empty() ? credential.routing_models.front().alias :
+                credential.prefix + "/" + credential.routing_models.front().alias;
+            const std::string id = "manual-runtime-" + std::to_string(++request_seq);
+            if (request_body.empty()) request_body = raw;
+            send_gpt_request(f, id, "claude", route, "gpt-6.3-astra", credential.auth_id, request_body, out);
+            std::string actual;
+            if (!should_rewrite) check_gpt_request_passthrough(out, request_body);
+            else {
+                CHECK(gpt_compat_callback_body(out, actual));
+                CHECK(actual.find(R"("name":"tool_search")") != std::string::npos);
+                CHECK(actual.find("You are Codex, OpenAI's official CLI for coding.") != std::string::npos);
+            }
+        };
+        auto assert_site = [&](const std::string& key, const std::string& status) {
+            const auto view = state_now();
+            const auto* sites = view.find("gpt_compat_sites");
+            CHECK(sites && sites->is_array());
+            bool found = false;
+            if (sites && sites->is_array()) for (const auto& site : sites->as_array()) {
+                if (site.find("provider_key") && site.find("provider_key")->as_string() == key) {
+                    found = true;
+                    CHECK(site.find("status") && site.find("status")->as_string() == status);
+                    if (key == a_key) {
+                        CHECK(site.find("provider_name") && site.find("provider_name")->as_string() == "KeyRuo");
+                        CHECK(site.find("base_url") && site.find("base_url")->as_string() == "https://keyruo.test/v1");
+                    }
+                }
+            }
+            CHECK(found);
+        };
+        auto refresh_yaml = [&](const std::string& next_yaml) {
+            ProviderCatalog next;
+            CHECK(extract_provider_catalog(next_yaml, next));
+            auto rows = JsonValue::make_array();
+            for (const auto& provider : next.providers) for (const auto& credential : provider.credentials) {
+                auto row = JsonValue::make_object(), models = JsonValue::make_array();
+                row.set("id", JsonValue::make_string(credential.auth_id));
+                for (const auto& model : credential.routing_models)
+                    models.as_array().push_back(JsonValue::make_string(model.alias.empty() ? model.name : model.alias));
+                row.set("models", std::move(models)); rows.as_array().push_back(std::move(row));
+            }
+            {
+                std::lock_guard<std::mutex> lock(f.inputs_mu);
+                f.yaml = next_yaml + "\nplugins:\n  configs:\n    xingchi-turn-fold: {enabled: true, target_name_prefix: ''}\n";
+                f.host_models.find("result")->set("credentials", std::move(rows));
+                f.host_models.set("ok", JsonValue::make_bool(true));
+            }
+            f.catalog = std::move(next);
+            CHECK_EQ(management_call(*f.core, "POST", "/refresh").status, 200);
+        };
+        send_for("KeyRuo", false);
+        CHECK_EQ(save_sites({a_key}).status, 200);
+        send_for("KeyRuo", true);
+        send_for("OmniAi", false);
+        send_for(u8"星驰API-Manual-Control", true);
+        for (const char* format : {"openai", "openai-response", "codex"}) {
+            send_gpt_request(f, "manual-format-" + std::string(format), format, "route-a", "gpt-6.3-astra", old_auth, raw, out);
+            check_gpt_request_passthrough(out, raw);
+        }
+        send_gpt_request(f, "manual-non-gpt", "claude", "claude-sonnet-4", "claude-sonnet-4", old_auth, raw, out);
+        check_gpt_request_passthrough(out, raw);
+        send_gpt_request(f, "manual-mismatch", "claude", "route-a", "gpt-other-model", old_auth, raw, out);
+        check_gpt_request_passthrough(out, raw);
+        auto check_manual_roundtrip = [&] {
+            for (bool stream : {false, true}) {
+                const std::string id = "manual-roundtrip-" + std::to_string(++request_seq);
+                CHECK_EQ(f.core->handle_call("request.intercept_before",
+                    make_gpt_intercept_event(id, "claude", "route-a", "route-a", old_auth, raw, stream), out), 0);
+                CHECK_EQ(f.core->handle_call("request.intercept_after",
+                    make_gpt_intercept_event(id, "claude", "route-a", "gpt-6.3-astra", old_auth, raw, stream), out), 0);
+                std::string actual;
+                CHECK(gpt_compat_callback_body(out, actual)); CHECK_EQ(actual, json_stringify(expected));
+                const std::string response_body = stream ? sse_response : response;
+                CHECK_EQ(f.core->handle_call(stream ? "response.intercept_stream_chunk" : "response.intercept_after",
+                    make_gpt_response_event(id, response_body, stream), out), 0);
+                CHECK(gpt_compat_callback_body(out, actual));
+                CHECK(actual.find(R"("name":"ToolSearch")") != std::string::npos);
+                CHECK(actual.find("tool_search") == std::string::npos);
+            }
+            check_gpt_response_passthrough(*f.core, "manual-unrelated-id", response);
+        };
+        check_manual_roundtrip();
+        f.core->shutdown(); f.core.reset(); ++f.boot->created_at; f.start();
+        bool restarted_ready = false;
+        for (int step = 0; step < 200; ++step) {
+            const auto view = state_now();
+            const auto* ready = view.find("gpt_compat_catalog_ready");
+            if (ready && ready->as_bool()) { restarted_ready = true; break; }
+            Sleep(5);
+        }
+        CHECK(restarted_ready); assert_site(a_key, "active"); check_manual_roundtrip();
+
+        // 仅兼容名单不会自动创建折叠规则，95 轮仍完整保留。
+        send_for("KeyRuo", true, fold_raw);
+        std::string manual_unfolded; CHECK(gpt_compat_callback_body(out, manual_unfolded));
+        CHECK_EQ(count_claude_assistant_turns(manual_unfolded), 95);
+        CHECK(state_now().find("rules") && state_now().find("rules")->as_array().empty());
+        for (const auto& changed_a : {
+                group("KeyRuo-Renamed", "https://keyruo.test/v1", "", "manual-a", "route-a"),
+                std::string(), group("KeyRuo", "https://different.test/v1", "", "manual-a", "route-a"),
+                group("KeyRuo", "https://keyruo.test/v1", "new-prefix", "manual-a", "route-a"),
+                a_group + a_group,
+                a_group + group("Same-Digest", "https://keyruo.test/v1", "", "manual-a", "route-a")}) {
+            refresh_yaml("api-keys:\n  codex:\n" + changed_a + others);
+            assert_site(a_key, "invalid_provider");
+            if (const auto* current_a = provider_named("KeyRuo")) {
+                if (current_a->ambiguous) {
+                    size_t ambiguous_count = 0;
+                    for (const auto& provider : f.catalog.providers) if (provider.ambiguous) ++ambiguous_count;
+                    CHECK(ambiguous_count >= size_t(2));
+                }
+                send_for("KeyRuo", false);
+            } else if (provider_named("KeyRuo-Renamed")) send_for("KeyRuo-Renamed", false);
+            else {
+                send_gpt_request(f, "manual-deleted-" + std::to_string(++request_seq), "claude", "route-a",
+                                 "gpt-6.3-astra", old_auth, raw, out);
+                check_gpt_request_passthrough(out, raw);
+            }
+            CHECK_EQ(save_sites({a_key, b_key}).status, 200);
+            assert_site(a_key, "invalid_provider"); send_for("OmniAi", true);
+            send_for(u8"星驰API-Manual-Control", true);
+            refresh_yaml(original_yaml); assert_site(a_key, "active"); send_for("KeyRuo", true);
+        }
+        // 人工多 owner 边界与真实 YAML 歧义分开，先断言合成前提。
+        ProviderCatalog multi = f.catalog;
+        const auto* single_a = provider_named("KeyRuo"); CHECK(single_a);
+        if (single_a) {
+            CHECK(manual_gpt_compat_site_matches(multi, single_a->provider_key, old_auth));
+            auto& owners = multi.by_auth_id.at(old_auth);
+            CHECK_EQ(owners.size(), size_t(1));
+            const size_t second = owners.front() == 0 ? 1 : 0;
+            owners.push_back(second);
+            CHECK_EQ(owners.size(), size_t(2)); CHECK(owners[0] != owners[1]);
+            CHECK(!multi.providers[owners[0]].ambiguous);
+            CHECK(!manual_gpt_compat_site_matches(multi, single_a->provider_key, old_auth));
+        }
+        // 目录暂停的 A/B/C 均非星驰；星驰另作对照。
+        CHECK_EQ(save_sites({a_key, b_key}).status, 200);
+        {
+            std::lock_guard<std::mutex> lock(f.inputs_mu);
+            f.host_models.set("ok", JsonValue::make_bool(false));
+        }
+        CHECK_EQ(management_call(*f.core, "POST", "/refresh").status, 200);
+        CHECK(state_now().find("gpt_compat_catalog_ready") && !state_now().find("gpt_compat_catalog_ready")->as_bool());
+        assert_site(a_key, "invalid_provider"); assert_site(b_key, "invalid_provider");
+        send_for("KeyRuo", false); send_for("OmniAi", false);
+        CHECK_EQ(save_sites({a_key, b_key, c_key}).status, 409);
+        CHECK_EQ(save_sites({a_key, b_key}).status, 200); CHECK_EQ(save_sites({a_key}).status, 200);
+        for (bool enabled : {false, true}) {
+            auto value = revision_update(); value.set("gpt_client_compat", JsonValue::make_bool(enabled));
+            CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &value).status, 200);
+        }
+        auto replacement_update = revision_update(); replacement_update.set("gpt_identity_replacements", original_replacements);
+        CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &replacement_update).status, 200);
+        refresh_yaml(original_yaml); assert_site(a_key, "active"); send_for("KeyRuo", true);
+        send_for("OmniAi", false); send_for("Extra", false);
+
+        // 普通校验/写盘失败保留实际运行名单；磁盘 CAS 冲突遵循既有暂停保护。
+        auto invalid_update = revision_update();
+        auto forged = JsonValue::make_array(); forged.as_array().push_back(JsonValue::make_object());
+        invalid_update.set("gpt_compat_sites", forged);
+        CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &invalid_update).status, 400);
+        send_for("KeyRuo", true); send_for("OmniAi", false);
+        auto stale_page = revision_update(); CHECK_EQ(save_sites({a_key}).status, 200);
+        stale_page.set("gpt_compat_sites", JsonValue::make_array());
+        CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &stale_page).status, 409);
+        send_for("KeyRuo", true); send_for("OmniAi", false);
+        std::string path, error; CHECK(resolve_state_file_path("", f.dir, path, error));
+        struct HeldStateFile {
+            HANDLE handle;
+            explicit HeldStateFile(const std::string& path) : handle(CreateFileA(path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+            ~HeldStateFile() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+        };
+        {
+            HeldStateFile held(path); CHECK(held.handle != INVALID_HANDLE_VALUE);
+            if (held.handle != INVALID_HANDLE_VALUE) {
+                CHECK_EQ(save_sites({b_key}).status, 502);
+                send_for("KeyRuo", true); send_for("OmniAi", false);
+            }
+        }
+        PersistedState external; CHECK(load_state_file(path, external, error) == StateLoadOutcome::Ok);
+        TriggerRecord external_record; external_record.id = "manual-runtime-external";
+        external_record.stable_key = "manual-runtime-external"; external.records.push_back(external_record);
+        uint64_t observed = 0;
+        CHECK(save_state_cas(path, external.disk_version, external, observed, error) == StateWriteOutcome::Ok);
+        CHECK_EQ(save_sites({b_key}).status, 409); send_for("KeyRuo", false); send_for("OmniAi", false);
+        CHECK_EQ(management_call(*f.core, "POST", "/refresh").status, 200);
+        CHECK(state_now().find("disk_conflict") && state_now().find("disk_conflict")->as_bool());
+        send_for("KeyRuo", false); send_for("OmniAi", false);
+        auto recover = revision_update(); recover.set("action", JsonValue::make_string("reload_disk"));
+        CHECK_EQ(management_call(*f.core, "POST", "/state/confirm-recover", &recover).status, 200);
+        CHECK_EQ(management_call(*f.core, "POST", "/refresh").status, 200);
+        send_for("KeyRuo", true); send_for("OmniAi", false);
+        PersistedState recovered_disk; CHECK(load_state_file(path, recovered_disk, error) == StateLoadOutcome::Ok);
+        CHECK_EQ(recovered_disk.records.back().id, std::string("manual-runtime-external"));
+
+        // 移除失效项后，即使恢复原身份也不再自动绑定。
+        refresh_yaml("api-keys:\n  codex:\n" + others); CHECK_EQ(save_sites({}).status, 200);
+        refresh_yaml(original_yaml); send_for("KeyRuo", false); CHECK_EQ(save_sites({a_key}).status, 200);
+        auto add_rule = revision_update(), rule = JsonValue::make_object(), models = JsonValue::make_array();
+        rule.set("provider_key", JsonValue::make_string(a_key)); rule.set("enabled", JsonValue::make_bool(true));
+        models.as_array().push_back(JsonValue::make_string("gpt-6.3-astra")); rule.set("models", models);
+        add_rule.set("rule", rule);
+        CHECK_EQ(management_call(*f.core, "POST", "/rules", &add_rule).status, 200);
+        for (bool keep_manual_site : {true, false}) {
+            const std::string id = "manual-fold-save-" + std::to_string(++request_seq);
+            CHECK_EQ(f.core->handle_call("request.intercept_before",
+                make_gpt_intercept_event(id, "claude", "route-a", "route-a", old_auth, fold_raw), out), 0);
+            CHECK_EQ(save_sites(keep_manual_site ? std::vector<std::string>{a_key} : std::vector<std::string>{}).status, 200);
+            CHECK_EQ(f.core->handle_call("request.intercept_after",
+                make_gpt_intercept_event(id, "claude", "route-a", "gpt-6.3-astra", old_auth, fold_raw), out), 0);
+            std::string actual; CHECK(gpt_compat_callback_body(out, actual));
+            CHECK_EQ(actual, keep_manual_site ? json_stringify(expected_fold_json) : expected_fold.body);
+        }
+        send_for("KeyRuo", false);
+        CHECK_EQ(save_sites({a_key}).status, 200);
+        auto disable = revision_update(); disable.set("gpt_client_compat", JsonValue::make_bool(false));
+        CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &disable).status, 200);
+        send_for("KeyRuo", false);
+        send_for("KeyRuo", false, raw);
+        send_gpt_request(f, "manual-disabled-fold", "claude", "route-a", "gpt-6.3-astra", old_auth, fold_raw, out);
+        std::string actual; CHECK(gpt_compat_callback_body(out, actual)); CHECK_EQ(actual, expected_fold.body);
+    }
+
     // Retry, request-id separation, completion, reconfigure, and shutdown cannot reuse an alias.
     send_gpt_request(fixture, "gpt-retry", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
     send_gpt_request(fixture, "gpt-retry", "claude", "claude-sonnet-4", "claude-sonnet-4", auth_id, raw, out);
@@ -6548,13 +6822,20 @@ void test_gpt_compat_settings_persistence_and_failure() {
           serialized_json.find("gpt_identity_replacements")->as_array().size() == size_t(3));
     JsonValue legacy_json = serialized_json;
     legacy_json.as_object().erase(std::remove_if(legacy_json.as_object().begin(), legacy_json.as_object().end(),
-        [](const auto& kv) { return kv.first == "gpt_client_compat" || kv.first == "gpt_identity_replacements"; }),
+        [](const auto& kv) { return kv.first == "gpt_client_compat" || kv.first == "gpt_identity_replacements" ||
+                                   kv.first == "gpt_compat_sites"; }),
         legacy_json.as_object().end());
+    CHECK(!legacy_json.find("gpt_compat_sites"));
     PersistedState legacy_loaded;
     bool unsupported = false;
     CHECK(deserialize_persisted_state(json_stringify(legacy_json), legacy_loaded, unsupported));
     CHECK(legacy_loaded.gpt_client_compat);
     CHECK_EQ(legacy_loaded.gpt_identity_replacements.size(), size_t(3));
+    CHECK(legacy_loaded.gpt_compat_sites.empty());
+    JsonValue legacy_roundtrip;
+    CHECK(json_parse(serialize_persisted_state(legacy_loaded), legacy_roundtrip));
+    CHECK(legacy_roundtrip.find("gpt_compat_sites") && legacy_roundtrip.find("gpt_compat_sites")->is_array() &&
+          legacy_roundtrip.find("gpt_compat_sites")->as_array().empty());
     PersistedState custom_state;
     custom_state.gpt_client_compat = false;
     custom_state.gpt_identity_replacements = {{"custom", ""}};
@@ -6564,6 +6845,52 @@ void test_gpt_compat_settings_persistence_and_failure() {
     CHECK(!custom_loaded.gpt_client_compat);
     CHECK_EQ(custom_loaded.gpt_identity_replacements.size(), size_t(1));
     CHECK_EQ(custom_loaded.gpt_identity_replacements[0].replacement, std::string(""));
+
+    const auto* default_manual_sites = serialized_json.find("gpt_compat_sites");
+    CHECK(default_manual_sites && default_manual_sites->is_array() && default_manual_sites->as_array().empty());
+    const std::string exact_manual_key = R"(["codex","KeyRuo-Test","https://keyruo.test/v1",""])";
+    JsonValue one_manual_site = JsonValue::make_object();
+    one_manual_site.set("provider_key", JsonValue::make_string(exact_manual_key));
+    one_manual_site.set("provider_name", JsonValue::make_string("KeyRuo-Test"));
+    one_manual_site.set("base_url", JsonValue::make_string("https://keyruo.test/v1"));
+    JsonValue manual_sites = JsonValue::make_array();
+    manual_sites.as_array().push_back(one_manual_site);
+    JsonValue manual_json = serialized_json;
+    manual_json.set("gpt_compat_sites", manual_sites);
+    PersistedState manual_loaded;
+    CHECK(deserialize_persisted_state(json_stringify(manual_json), manual_loaded, unsupported));
+    JsonValue manual_roundtrip;
+    CHECK(json_parse(serialize_persisted_state(manual_loaded), manual_roundtrip));
+    const auto* roundtrip_sites = manual_roundtrip.find("gpt_compat_sites");
+    CHECK(roundtrip_sites && roundtrip_sites->is_array() && roundtrip_sites->as_array().size() == size_t(1));
+    if (roundtrip_sites && roundtrip_sites->is_array() && roundtrip_sites->as_array().size() == size_t(1)) {
+        const auto& saved_site = roundtrip_sites->as_array()[0];
+        CHECK(saved_site.find("provider_key") && saved_site.find("provider_key")->as_string() == exact_manual_key);
+        CHECK(saved_site.find("provider_name") && saved_site.find("provider_name")->as_string() == "KeyRuo-Test");
+        CHECK(saved_site.find("base_url") && saved_site.find("base_url")->as_string() == "https://keyruo.test/v1");
+    }
+    auto manual_sites_rejected = [&](JsonValue sites_value) {
+        JsonValue candidate = serialized_json;
+        candidate.set("gpt_compat_sites", std::move(sites_value));
+        PersistedState parsed;
+        bool future = false;
+        return !deserialize_persisted_state(json_stringify(candidate), parsed, future);
+    };
+    CHECK(manual_sites_rejected(JsonValue::make_string("not-an-array")));
+    JsonValue malformed_site = one_manual_site;
+    malformed_site.set("provider_key", JsonValue::make_string("not-a-four-field-key"));
+    JsonValue malformed_sites = JsonValue::make_array();
+    malformed_sites.as_array().push_back(std::move(malformed_site));
+    CHECK(manual_sites_rejected(std::move(malformed_sites)));
+    JsonValue duplicate_sites = JsonValue::make_array();
+    duplicate_sites.as_array().push_back(one_manual_site);
+    duplicate_sites.as_array().push_back(one_manual_site);
+    CHECK(manual_sites_rejected(std::move(duplicate_sites)));
+    JsonValue non_codex_site = one_manual_site;
+    non_codex_site.set("provider_key", JsonValue::make_string(R"(["claude","KeyRuo-Test","https://keyruo.test/v1",""])"));
+    JsonValue non_codex_sites = JsonValue::make_array();
+    non_codex_sites.as_array().push_back(std::move(non_codex_site));
+    CHECK(manual_sites_rejected(std::move(non_codex_sites)));
 
     const std::string providers = R"(api-keys:
   codex:
@@ -6692,6 +7019,319 @@ void test_gpt_compat_settings_persistence_and_failure() {
           replacements_after_restart->as_array().empty());
     send_gpt_request(fixture, "settings-restart-disabled", "claude", "gpt-route", "gpt-6.3-astra", auth_id, body, out);
     check_gpt_request_passthrough(out, body);
+
+    // Manual-site persistence and strict management API validation.
+    const std::string manual_providers = R"(api-keys:
+  codex:
+    - name: "KeyRuo-Manual-Test"
+      base-url: "https://user:secret@keyruo.test/v1?token=hidden#frag"
+      prefix: "rk/"
+      models: [{name: gpt-6.3-astra, alias: gpt-keyruo}]
+      keys: [{api-key: sk-keyruo-manual-test}]
+    - name: "OmniAi-Manual-Test"
+      base-url: https://omniai.test/v1
+      models: [{name: gpt-6.3-astra, alias: gpt-omniai}]
+      keys: [{api-key: sk-omniai-manual-test}]
+    - name: "Ambiguous-A"
+      base-url: https://shared.test/v1
+      models: [{name: gpt-6.3-astra}]
+      keys: [{api-key: sk-shared-manual-test}]
+    - name: "Ambiguous-B"
+      base-url: https://shared.test/v1
+      models: [{name: gpt-6.3-astra}]
+      keys: [{api-key: sk-shared-manual-test}]
+    - name: "No-Credential"
+      base-url: https://empty.test/v1
+      models: [{name: gpt-6.3-astra}]
+      keys: []
+  openai-compatibility:
+    - name: "Legacy-Manual-Test"
+      base-url: https://legacy.test/v1
+      models: [{name: gpt-6.3-astra}]
+      keys: [{api-key: sk-legacy-manual-test}]
+)";
+    ZeroConfigFixture manual_fixture(manual_providers);
+    auto get_manual_state = [&]() { return management_call(*manual_fixture.core, "GET", "/state").body; };
+    auto put_manual_update = [&](const JsonValue& change) {
+        return management_call(*manual_fixture.core, "PUT", "/gpt-compat", &change);
+    };
+    auto make_manual_update = [&](const JsonValue& current) {
+        JsonValue change = JsonValue::make_object();
+        if (const auto* revision = current.find("ui_revision")) change.set("ui_revision", *revision);
+        return change;
+    };
+    auto manual_public_key = [&](std::string_view provider_name) {
+        for (const auto& provider : manual_fixture.catalog.providers) {
+            if (provider.provider_name == provider_name) return public_provider_key(provider.provider_key);
+        }
+        return std::string();
+    };
+    auto manual_provider_row = [](const JsonValue& current, std::string_view name) -> const JsonValue* {
+        const auto* providers_value = current.find("providers");
+        if (!providers_value || !providers_value->is_array()) return nullptr;
+        for (const auto& row : providers_value->as_array()) {
+            const auto* provider_name = row.find("provider_name");
+            if (provider_name && provider_name->is_string() && provider_name->as_string() == name) return &row;
+        }
+        return nullptr;
+    };
+    auto manual_site_array = [](const JsonValue& current) -> const JsonValue* {
+        const auto* sites_value = current.find("gpt_compat_sites");
+        return sites_value && sites_value->is_array() ? sites_value : nullptr;
+    };
+    const JsonValue manual_initial = get_manual_state();
+    const auto* catalog_ready = manual_initial.find("gpt_compat_catalog_ready");
+    CHECK(catalog_ready && catalog_ready->is_bool() && catalog_ready->as_bool());
+    const auto* keyruo_row = manual_provider_row(manual_initial, "KeyRuo-Manual-Test");
+    const auto* omni_row = manual_provider_row(manual_initial, "OmniAi-Manual-Test");
+    const auto* ambiguous_row = manual_provider_row(manual_initial, "Ambiguous-A");
+    const auto* empty_row = manual_provider_row(manual_initial, "No-Credential");
+    const auto* legacy_row = manual_provider_row(manual_initial, "Legacy-Manual-Test");
+    CHECK(keyruo_row && keyruo_row->find("from_api_keys_codex") && keyruo_row->find("from_api_keys_codex")->as_bool());
+    CHECK(keyruo_row && keyruo_row->find("gpt_compat_selectable") && keyruo_row->find("gpt_compat_selectable")->as_bool());
+    CHECK(omni_row && omni_row->find("gpt_compat_selectable") && omni_row->find("gpt_compat_selectable")->as_bool());
+    CHECK(ambiguous_row && ambiguous_row->find("ambiguous") && ambiguous_row->find("ambiguous")->as_bool());
+    CHECK(ambiguous_row && ambiguous_row->find("gpt_compat_selectable") && !ambiguous_row->find("gpt_compat_selectable")->as_bool());
+    int64_t empty_key_count = -1;
+    const auto* empty_key_count_value = empty_row ? empty_row->find("key_count") : nullptr;
+    CHECK(empty_key_count_value && empty_key_count_value->as_int64(empty_key_count) && empty_key_count == 0);
+    CHECK(empty_row && empty_row->find("gpt_compat_selectable") && !empty_row->find("gpt_compat_selectable")->as_bool());
+    CHECK(legacy_row && legacy_row->find("from_api_keys_codex") && !legacy_row->find("from_api_keys_codex")->as_bool());
+    CHECK(legacy_row && legacy_row->find("gpt_compat_selectable") && !legacy_row->find("gpt_compat_selectable")->as_bool());
+    ZeroConfigFixture legacy_codex_fixture(R"(codex-api-key:
+  - name: "Legacy-Codex-Manual-Test"
+    base-url: https://legacy-codex.test/v1
+    models: [{name: gpt-6.3-astra}]
+    keys: [{api-key: sk-legacy-codex-manual-test}]
+)");
+    const JsonValue legacy_codex_state = management_call(*legacy_codex_fixture.core, "GET", "/state").body;
+    const auto* legacy_codex_row = manual_provider_row(legacy_codex_state, "Legacy-Codex-Manual-Test");
+    CHECK(legacy_codex_row && legacy_codex_row->find("from_api_keys_codex") && !legacy_codex_row->find("from_api_keys_codex")->as_bool());
+    CHECK(legacy_codex_row && legacy_codex_row->find("gpt_compat_selectable") && !legacy_codex_row->find("gpt_compat_selectable")->as_bool());
+    const std::string keyruo_public = manual_public_key("KeyRuo-Manual-Test");
+    const std::string omniai_public = manual_public_key("OmniAi-Manual-Test");
+    const std::string ambiguous_public = manual_public_key("Ambiguous-A");
+    const std::string empty_public = manual_public_key("No-Credential");
+    const std::string legacy_public = manual_public_key("Legacy-Manual-Test");
+    CHECK(!keyruo_public.empty() && !omniai_public.empty() && !ambiguous_public.empty() &&
+          !empty_public.empty() && !legacy_public.empty());
+    auto site_list_json = [&](const JsonValue& current) {
+        const auto* sites_value = manual_site_array(current);
+        return sites_value ? json_stringify(*sites_value) : std::string("<missing>");
+    };
+    auto put_sites = [&](const JsonValue& current, JsonValue sites_value) {
+        JsonValue change = make_manual_update(current);
+        change.set("gpt_compat_sites", std::move(sites_value));
+        return put_manual_update(change);
+    };
+    JsonValue selected_sites = JsonValue::make_array();
+    selected_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    CHECK_EQ(put_sites(manual_initial, selected_sites).status, 200);
+    JsonValue manual_saved = get_manual_state();
+    const auto* saved_sites = manual_site_array(manual_saved);
+    CHECK(saved_sites && saved_sites->as_array().size() == size_t(1));
+    if (saved_sites && saved_sites->as_array().size() == size_t(1)) {
+        const auto& saved = saved_sites->as_array()[0];
+        CHECK(saved.find("provider_key") && saved.find("provider_key")->as_string() == keyruo_public);
+        CHECK(saved.find("provider_name") && saved.find("provider_name")->as_string() == "KeyRuo-Manual-Test");
+        CHECK(saved.find("base_url") && saved.find("base_url")->as_string() == "https://keyruo.test/v1");
+        CHECK(saved.find("status") && saved.find("status")->as_string() == "active");
+    }
+    CHECK(json_stringify(manual_saved).find("user:secret") == std::string::npos);
+    CHECK(json_stringify(manual_saved).find("token=hidden") == std::string::npos);
+    std::string manual_state_path;
+    CHECK(resolve_state_file_path("", manual_fixture.dir, manual_state_path, path_error));
+    PersistedState manual_disk;
+    CHECK(load_state_file(manual_state_path, manual_disk, path_error) == StateLoadOutcome::Ok);
+    JsonValue manual_disk_json;
+    CHECK(json_parse(serialize_persisted_state(manual_disk), manual_disk_json));
+    const auto* disk_sites = manual_disk_json.find("gpt_compat_sites");
+    CHECK(disk_sites && disk_sites->is_array() && disk_sites->as_array().size() == size_t(1));
+    if (disk_sites && disk_sites->is_array() && disk_sites->as_array().size() == size_t(1)) {
+        CHECK(disk_sites->as_array()[0].find("provider_key") &&
+              disk_sites->as_array()[0].find("provider_key")->as_string() ==
+                  manual_fixture.catalog.providers[0].provider_key);
+    }
+    auto rejected_sites_preserve_old = [&](JsonValue bad_sites) {
+        const JsonValue before = get_manual_state();
+        const std::string before_sites = site_list_json(before);
+        PersistedState disk_before;
+        CHECK(load_state_file(manual_state_path, disk_before, path_error) == StateLoadOutcome::Ok);
+        JsonValue disk_before_json;
+        CHECK(json_parse(serialize_persisted_state(disk_before), disk_before_json));
+        const auto* disk_before_sites = disk_before_json.find("gpt_compat_sites");
+        const std::string before_disk_sites = disk_before_sites ? json_stringify(*disk_before_sites) : std::string("<missing>");
+        JsonValue update_value = make_manual_update(before);
+        update_value.set("gpt_compat_sites", std::move(bad_sites));
+        CHECK_EQ(put_manual_update(update_value).status, 400);
+        const JsonValue after = get_manual_state();
+        CHECK_EQ(site_list_json(after), before_sites);
+        if (const auto* before_revision = before.find("ui_revision")) {
+            CHECK(after.find("ui_revision") && after.find("ui_revision")->as_string() == before_revision->as_string());
+        }
+        PersistedState disk_after;
+        CHECK(load_state_file(manual_state_path, disk_after, path_error) == StateLoadOutcome::Ok);
+        JsonValue disk_after_json;
+        CHECK(json_parse(serialize_persisted_state(disk_after), disk_after_json));
+        const auto* current_disk_sites = disk_after_json.find("gpt_compat_sites");
+        CHECK(current_disk_sites && json_stringify(*current_disk_sites) == before_disk_sites);
+    };
+    JsonValue duplicate_manual_sites = JsonValue::make_array();
+    duplicate_manual_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    duplicate_manual_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    rejected_sites_preserve_old(std::move(duplicate_manual_sites));
+    JsonValue unknown_manual_sites = JsonValue::make_array();
+    unknown_manual_sites.as_array().push_back(JsonValue::make_string("p-not-in-current-catalog"));
+    rejected_sites_preserve_old(std::move(unknown_manual_sites));
+    for (const auto& rejected_key : {legacy_public, ambiguous_public, empty_public}) {
+        JsonValue rejected = JsonValue::make_array();
+        rejected.as_array().push_back(JsonValue::make_string(rejected_key));
+        rejected_sites_preserve_old(std::move(rejected));
+    }
+    JsonValue non_string_sites = JsonValue::make_array();
+    non_string_sites.as_array().push_back(JsonValue::make_int(7));
+    rejected_sites_preserve_old(std::move(non_string_sites));
+    JsonValue invalid_combo = make_manual_update(get_manual_state());
+    invalid_combo.set("gpt_client_compat", JsonValue::make_bool(false));
+    invalid_combo.set("gpt_identity_replacements", JsonValue::make_array());
+    JsonValue invalid_combo_sites = JsonValue::make_array();
+    invalid_combo_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    invalid_combo_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    invalid_combo.set("gpt_compat_sites", std::move(invalid_combo_sites));
+    CHECK_EQ(put_manual_update(invalid_combo).status, 400);
+    const JsonValue after_invalid_combo = get_manual_state();
+    CHECK(after_invalid_combo.find("gpt_client_compat") && after_invalid_combo.find("gpt_client_compat")->as_bool());
+    CHECK(after_invalid_combo.find("gpt_identity_replacements") &&
+          after_invalid_combo.find("gpt_identity_replacements")->as_array().size() == size_t(3));
+    CHECK_EQ(site_list_json(after_invalid_combo), site_list_json(manual_saved));
+    JsonValue clear_manual_sites = JsonValue::make_array();
+    CHECK_EQ(put_sites(get_manual_state(), std::move(clear_manual_sites)).status, 200);
+    const JsonValue after_clear_manual_sites = get_manual_state();
+    CHECK(manual_site_array(after_clear_manual_sites) && manual_site_array(after_clear_manual_sites)->as_array().empty());
+    JsonValue restore_manual_sites = JsonValue::make_array();
+    restore_manual_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    CHECK_EQ(put_sites(get_manual_state(), std::move(restore_manual_sites)).status, 200);
+
+    // A real replacement failure must preserve the old file and in-memory list.
+    HANDLE held_state = CreateFileA(manual_state_path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(held_state != INVALID_HANDLE_VALUE);
+    if (held_state != INVALID_HANDLE_VALUE) {
+        CHECK(load_state_file(manual_state_path, manual_disk, path_error) == StateLoadOutcome::Ok);
+        JsonValue locked_before_disk_json;
+        CHECK(json_parse(serialize_persisted_state(manual_disk), locked_before_disk_json));
+        const auto* locked_before_disk_sites = locked_before_disk_json.find("gpt_compat_sites");
+        const std::string locked_before_disk_sites_json = locked_before_disk_sites
+            ? json_stringify(*locked_before_disk_sites) : std::string("<missing>");
+        PersistedState direct_candidate = manual_disk;
+        direct_candidate.gpt_client_compat = false;
+        uint64_t direct_observed = manual_disk.disk_version;
+        CHECK(save_state_cas(manual_state_path, manual_disk.disk_version, direct_candidate,
+                             direct_observed, path_error) == StateWriteOutcome::WriteFailed);
+        CHECK(path_error.find("replace_state_failed:") == 0);
+        const JsonValue before_failed_put = get_manual_state();
+        JsonValue failed_sites = JsonValue::make_array();
+        failed_sites.as_array().push_back(JsonValue::make_string(omniai_public));
+        JsonValue failed_update = make_manual_update(before_failed_put);
+        failed_update.set("gpt_compat_sites", std::move(failed_sites));
+        const auto failed_put = put_manual_update(failed_update);
+        CHECK_EQ(failed_put.status, 502);
+        const JsonValue after_failed_put = get_manual_state();
+        CHECK_EQ(site_list_json(after_failed_put), site_list_json(before_failed_put));
+        CHECK(after_failed_put.find("gpt_client_compat") && after_failed_put.find("gpt_client_compat")->as_bool());
+        PersistedState failed_disk;
+        CHECK(load_state_file(manual_state_path, failed_disk, path_error) == StateLoadOutcome::Ok);
+        CHECK_EQ(failed_disk.disk_version, manual_disk.disk_version);
+        JsonValue failed_disk_json;
+        CHECK(json_parse(serialize_persisted_state(failed_disk), failed_disk_json));
+        const auto* failed_disk_sites = failed_disk_json.find("gpt_compat_sites");
+        CHECK(failed_disk_sites && json_stringify(*failed_disk_sites) == locked_before_disk_sites_json);
+        CloseHandle(held_state);
+    }
+
+    // A stale page revision is separate from a real disk CAS conflict.
+    const JsonValue stale_manual_page = get_manual_state();
+    JsonValue changed_sites = JsonValue::make_array();
+    changed_sites.as_array().push_back(JsonValue::make_string(omniai_public));
+    CHECK_EQ(put_sites(stale_manual_page, changed_sites).status, 200);
+    JsonValue stale_sites = JsonValue::make_array();
+    stale_sites.as_array().push_back(JsonValue::make_string(keyruo_public));
+    JsonValue stale_manual_update = make_manual_update(stale_manual_page);
+    stale_manual_update.set("gpt_compat_sites", std::move(stale_sites));
+    CHECK_EQ(put_manual_update(stale_manual_update).status, 409);
+    const JsonValue after_stale_manual = get_manual_state();
+    CHECK(after_stale_manual.find("disk_conflict") && !after_stale_manual.find("disk_conflict")->as_bool());
+    JsonValue expected_changed_site = JsonValue::make_object();
+    expected_changed_site.set("provider_key", JsonValue::make_string(omniai_public));
+    expected_changed_site.set("provider_name", JsonValue::make_string("OmniAi-Manual-Test"));
+    expected_changed_site.set("base_url", JsonValue::make_string("https://omniai.test/v1"));
+    expected_changed_site.set("status", JsonValue::make_string("active"));
+    JsonValue expected_changed_sites = JsonValue::make_array();
+    expected_changed_sites.as_array().push_back(std::move(expected_changed_site));
+    CHECK_EQ(site_list_json(after_stale_manual), json_stringify(expected_changed_sites));
+    JsonValue keyruo_again = JsonValue::make_array();
+    keyruo_again.as_array().push_back(JsonValue::make_string(keyruo_public));
+    CHECK_EQ(put_sites(get_manual_state(), std::move(keyruo_again)).status, 200);
+
+    CHECK(load_state_file(manual_state_path, manual_disk, path_error) == StateLoadOutcome::Ok);
+    FoldRule manual_external_rule; manual_external_rule.id = "manual-external-rule";
+    manual_external_rule.provider_key = "external"; manual_external_rule.models = {"gpt-6.3-astra"};
+    manual_disk.rules.push_back(manual_external_rule);
+    TriggerRecord manual_external_record; manual_external_record.id = "manual-external-record";
+    manual_external_record.stable_key = "manual-external";
+    manual_disk.records.push_back(manual_external_record);
+    uint64_t manual_external_version = 0;
+    CHECK(save_state_cas(manual_state_path, manual_disk.disk_version, manual_disk,
+                         manual_external_version, path_error) == StateWriteOutcome::Ok);
+    const JsonValue before_manual_disk_conflict = get_manual_state();
+    JsonValue conflicting_sites = JsonValue::make_array();
+    conflicting_sites.as_array().push_back(JsonValue::make_string(omniai_public));
+    CHECK_EQ(put_sites(before_manual_disk_conflict, std::move(conflicting_sites)).status, 409);
+    const JsonValue after_manual_disk_conflict = get_manual_state();
+    CHECK(after_manual_disk_conflict.find("disk_conflict") && after_manual_disk_conflict.find("disk_conflict")->as_bool());
+    CHECK_EQ(site_list_json(after_manual_disk_conflict), site_list_json(before_manual_disk_conflict));
+    PersistedState after_manual_external_disk;
+    CHECK(load_state_file(manual_state_path, after_manual_external_disk, path_error) == StateLoadOutcome::Ok);
+    CHECK_EQ(after_manual_external_disk.rules.size(), manual_disk.rules.size());
+    CHECK_EQ(after_manual_external_disk.records.size(), manual_disk.records.size());
+    CHECK_EQ(serialize_persisted_state(after_manual_external_disk), serialize_persisted_state(manual_disk));
+
+    // A pure manual-list save must not invalidate an already-started fold request.
+    const std::string race_providers = R"(api-keys:
+  codex:
+    - name: "KeyRuo-Race-Test"
+      base-url: https://keyruo-race.test/v1
+      models: [{name: gpt-6.3-astra, alias: gpt-race}]
+      keys: [{api-key: sk-keyruo-race-test}]
+    - name: "OmniAi-Race-Test"
+      base-url: https://omniai-race.test/v1
+      models: [{name: gpt-6.3-astra, alias: gpt-race-other}]
+      keys: [{api-key: sk-omniai-race-test}]
+)";
+    ZeroConfigFixture race_fixture(race_providers, {"gpt-6.3-astra"}, false, false, 95, 40);
+    const std::string race_auth = race_fixture.auth();
+    const std::string race_id = "manual-list-save-during-fold";
+    const std::string race_raw = make_claude_tool_req(95);
+    PluginConfig race_cfg;
+    const auto expected_race_fold = fold_request_body("claude", race_raw, race_cfg);
+    CHECK(expected_race_fold.status == FoldStatus::Folded);
+    const auto race_before = make_gpt_intercept_event(race_id, "claude", "gpt-race", "gpt-race",
+                                                      race_auth, race_raw, false);
+    CHECK_EQ(race_fixture.core->handle_call("request.intercept_before", race_before, out), 0);
+    const JsonValue race_state = management_call(*race_fixture.core, "GET", "/state").body;
+    JsonValue race_site = JsonValue::make_array();
+    race_site.as_array().push_back(JsonValue::make_string(public_provider_key(race_fixture.catalog.providers[1].provider_key)));
+    JsonValue race_update = JsonValue::make_object();
+    race_update.set("ui_revision", *race_state.find("ui_revision"));
+    race_update.set("gpt_compat_sites", std::move(race_site));
+    CHECK_EQ(management_call(*race_fixture.core, "PUT", "/gpt-compat", &race_update).status, 200);
+    const auto race_after = make_gpt_intercept_event(race_id, "claude", "gpt-race", "gpt-6.3-astra",
+                                                     race_auth, race_raw, false);
+    CHECK_EQ(race_fixture.core->handle_call("request.intercept_after", race_after, out), 0);
+    std::string race_decoded;
+    CHECK(gpt_compat_callback_body(out, race_decoded));
+    CHECK_EQ(race_decoded, expected_race_fold.body);
 
     // An external CAS write must survive a stale compatibility-settings revision.
     CHECK(load_state_file(state_path, disk_state, path_error) == StateLoadOutcome::Ok);
@@ -7701,7 +8341,8 @@ void test_panel_html_zero_config_and_auth_contract() {
              u8"已配置折叠的供应商", u8"修改模型", u8"删除", u8"自动收录",
              u8"修改生效模型", u8"折叠触发设置", u8"触发轮数", u8"保留轮数",
              u8"保存参数", u8"触发自动收录", u8"触发记录（最近 50 条）", u8"清空记录",
-             u8"插件版本 v0.6.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
+             u8"插件版本 v0.7.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
+             u8"手动追加站点", u8"添加手动站点", u8"移除手动站点", u8"保存手动站点", u8"失效",
              u8"添加", u8"恢复默认", u8"保存兼容设置", u8"删除该句",
              u8"确认保存至磁盘", u8"刷新采用磁盘最新状态",
              u8"待选择供应商", u8"待选择模型", u8"供应商已失效", u8"模型已失效"}) {
@@ -7731,6 +8372,14 @@ void test_panel_html_zero_config_and_auth_contract() {
     CHECK(html.find("/gpt-compat") != std::string::npos);
     CHECK(html.find("state.gpt_client_compat") != std::string::npos);
     CHECK(html.find("state.gpt_identity_replacements") != std::string::npos);
+    CHECK(html.find("state.gpt_compat_sites") != std::string::npos);
+    CHECK(html.find("state.gpt_compat_catalog_ready") != std::string::npos);
+    CHECK(html.find("gpt_compat_selectable") != std::string::npos);
+    CHECK(html.find("prefix") != std::string::npos);
+    CHECK(html.find("saveManualSites") != std::string::npos);
+    CHECK(html.find("gpt_compat_sites:") != std::string::npos);
+    CHECK(html.find("handover_unconfirmed") != std::string::npos);
+    CHECK(html.find("save_warning") != std::string::npos);
     CHECK(html.find("gpt-compat-toggle") != std::string::npos);
     CHECK(html.find("gpt-replacements") != std::string::npos);
     CHECK(html.find("setMsg") != std::string::npos);
