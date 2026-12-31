@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "gpt_compat.hpp"
 #include "local_http.hpp"
 #include "management.hpp"
 
@@ -157,8 +158,10 @@ private:
         int observed_turns = -1;
         bool has_emitted_stream_chunk = false;
         bool observed_websocket_event = false;
-        std::string gpt_tool_alias;
+        GptToolAliases gpt_tool_aliases;
         bool gpt_compat_applied = false;
+        std::string gpt_request_digest;
+        bool gpt_stream_verified = false;
     };
 
     HostCallFn host_call_;

@@ -25,6 +25,20 @@
 #include "sha256.hpp"
 #include "state_store.hpp"
 
+namespace xctf {
+
+thread_local std::function<void()> gpt_commit_hook, gpt_lifecycle_hook;
+
+void test_gpt_before_commit() {
+    if (auto hook = std::exchange(gpt_commit_hook, {})) hook();
+}
+
+void test_gpt_after_lifecycle_advance() {
+    if (auto hook = std::exchange(gpt_lifecycle_hook, {})) hook();
+}
+
+} // namespace xctf
+
 namespace {
 
 std::atomic<bool> g_fail_new{false};
@@ -1769,7 +1783,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && meta->find("Name")->as_string() == u8"破除百限");
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.7.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.8.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
@@ -2327,9 +2341,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.7.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.8.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.7.0.dll";
+    return "build\\xingchi-turn-fold-v0.8.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2425,7 +2439,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.7.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.8.0"));
     const auto* name = metadata ? metadata->find("Name") : nullptr;
     CHECK(name && name->is_string() && name->as_string() == u8"破除百限");
     int64_t schema = 0;
@@ -6769,6 +6783,512 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
     check_gpt_response_passthrough(*fixture.core, "gpt-shutdown", response);
 }
 
+const char* mapping_providers = u8R"(api-keys:
+  codex:
+    - name: 星驰API-Map
+      base-url: https://map.test/v1
+      models: [{name: gpt-6.1-sol, alias: route-x}, {name: other-model}]
+      keys: [{api-key: map-x}]
+    - name: Manual
+      base-url: https://manual.test/v1
+      models: [{name: gpt-6.1-sol, alias: route-m}]
+      keys: [{api-key: map-m}]
+    - name: Other
+      base-url: https://other.test/v1
+      models: [{name: gpt-6.1-sol, alias: route-o}]
+      keys: [{api-key: map-o}]
+)";
+
+using MappingNames = std::vector<std::string>;
+const MappingNames original_names{"Read", "Skill", "ToolSearch"};
+const MappingNames mapped_names{"_Read", "_Skill", "tool_search"};
+const MappingNames occupied_names{"__Read", "__Skill", "cpa_tool_search"};
+
+void add_mapping_tools(xctf::JsonValue& root, const MappingNames& names) {
+    using namespace xctf;
+    for (const auto& name : names) {
+        JsonValue tool;
+        CHECK(json_parse(R"({"description":"Read _Skill ToolSearch 私有标记","input_schema":{"type":"object","properties":{"name":{"type":"string","enum":["Read","_Skill"]}},"required":["name"]}})", tool));
+        tool.set("name", JsonValue::make_string(name));
+        root.find("tools")->as_array().push_back(std::move(tool));
+    }
+}
+
+xctf::JsonValue mapping_body(int turns = 1) {
+    using namespace xctf;
+    JsonValue body;
+    CHECK(json_parse(make_claude_tool_req(turns, true, 3), body));
+    body.set("tools", JsonValue::make_array());
+    add_mapping_tools(body, {"Read", "Skill", "ToolSearch", "Edit"});
+    auto& msgs = body.find("messages")->as_array();
+    for (int turn : {0, turns - 1}) {
+        auto& calls = msgs[1 + 2 * turn].find("content")->as_array();
+        for (size_t i = 0; i < original_names.size(); ++i) {
+            calls[i].set("name", JsonValue::make_string(original_names[i]));
+            calls[i].set("call_id", JsonValue::make_string("call_Read_" + std::to_string(i)));
+            calls[i].find("input")->set("name", JsonValue::make_string("_Skill"));
+        }
+    }
+    auto& results = msgs.back().find("content")->as_array();
+    results[0].set("content", JsonValue::make_string("Read _Skill ToolSearch"));
+    results.back().set("text", JsonValue::make_string("_Skill ToolSearch Read"));
+    return body;
+}
+
+// 只按夹具固定下标填写预期，不从实际输出推导别名。
+void expect_mapping_names(xctf::JsonValue& expected, const MappingNames& names) {
+    using namespace xctf;
+    auto& msgs = expected.find("messages")->as_array();
+    auto& calls = msgs.at(msgs.size() - 2).find("content")->as_array();
+    for (size_t i = 0; i < names.size(); ++i) {
+        expected.find("tools")->as_array().at(i).set("name", JsonValue::make_string(names[i]));
+        calls.at(i).set("name", JsonValue::make_string(names[i]));
+    }
+}
+
+std::string mapping_rpc(ZeroConfigFixture& f, const char* method, const std::string& req) {
+    using namespace xctf;
+    std::string out;
+    CHECK_EQ(f.core->handle_call(method, req, out), 0);
+    JsonValue env;
+    CHECK(json_parse(out, env) && env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+    return out;
+}
+
+std::string mapping_request(ZeroConfigFixture& f, const std::string& id, const std::string& raw,
+                            bool stream = false, size_t site = 0, std::string source = "claude",
+                            std::string model = "gpt-6.1-sol", std::string route = "") {
+    const auto& auth = f.catalog.providers.at(site).credentials.at(0).auth_id;
+    if (route.empty()) route = MappingNames{"route-x", "route-m", "route-o"}.at(site);
+    mapping_rpc(f, "request.intercept_before", make_gpt_intercept_event(id, source, route, route, auth, raw, stream));
+    return mapping_rpc(f, "request.intercept_after", make_gpt_intercept_event(id, source, route, model, auth, raw, stream));
+}
+
+std::string mapping_decoded(const std::string& out) {
+    std::string body;
+    CHECK(gpt_compat_callback_body(out, body));
+    return body;
+}
+
+std::string mapping_response(ZeroConfigFixture& f, const std::string& id, const std::string& raw, bool stream) {
+    return mapping_decoded(mapping_rpc(f, stream ? "response.intercept_stream_chunk" : "response.intercept_after",
+        make_gpt_response_event(id, raw, stream)));
+}
+
+size_t mapping_logs(ZeroConfigFixture& f) {
+    std::lock_guard<std::mutex> lock(f.inputs_mu);
+    return f.host_logs.size();
+}
+
+void check_mapping_warning(ZeroConfigFixture& f, size_t before, const std::string& raw) {
+    std::lock_guard<std::mutex> lock(f.inputs_mu);
+    CHECK_EQ(f.host_logs.size(), before + 1);
+    if (f.host_logs.size() <= before) return;
+    const auto& log = f.host_logs.back();
+    CHECK(log.find("warn") != std::string::npos);
+    CHECK(log.find(u8"私有标记") == std::string::npos);
+    CHECK(log.find(raw) == std::string::npos && log.find(xctf::base64_encode(raw)) == std::string::npos);
+}
+
+void test_gpt_tool_mapping_request() {
+    using namespace xctf;
+    ZeroConfigFixture f(mapping_providers);
+    int seq = 0;
+    auto check_body = [&](const JsonValue& input, const JsonValue& expected) {
+        const auto raw = json_stringify(input);
+        const auto out = mapping_request(f, "fields-" + std::to_string(++seq), raw);
+        const auto actual = mapping_decoded(out);
+        CHECK_EQ(actual, json_stringify(expected));
+        JsonValue parsed;
+        CHECK(json_parse(actual, parsed));
+        const auto* tools = parsed.find("tools");
+        const auto& original = input.find("tools")->as_array();
+        CHECK(tools && tools->is_array() && tools->as_array().size() == original.size());
+        if (!tools || !tools->is_array() || tools->as_array().size() != original.size()) return;
+        for (size_t i = 0; i < original.size(); ++i) {
+            for (const char* field : {"description", "input_schema"}) {
+                const auto* after = tools->as_array()[i].find(field);
+                CHECK(after != nullptr);
+                if (after) CHECK_EQ(json_stringify(*after), json_stringify(*original[i].find(field)));
+            }
+        }
+    };
+    for (size_t i = 0; i < original_names.size(); ++i) {
+        auto body = mapping_body();
+        JsonValue choice = JsonValue::make_object();
+        choice.set("type", JsonValue::make_string("tool"));
+        choice.set("name", JsonValue::make_string(original_names[i]));
+        body.set("tool_choice", choice);
+        auto expected = body;
+        expect_mapping_names(expected, mapped_names);
+        expected.find("tool_choice")->set("name", JsonValue::make_string(mapped_names[i]));
+        check_body(body, expected);
+    }
+    auto body = mapping_body();
+    body.set("tool_choice", JsonValue::make_string("Read"));
+    add_mapping_tools(body, {"_Read", "__Read", "_Skill", "tool_search"});
+    auto expected = body;
+    expect_mapping_names(expected, {"___Read", "__Skill", "cpa_tool_search"});
+    check_body(body, expected);
+    body = mapping_body();
+    body.set("tool_choice", JsonValue::make_object());
+    body.find("tool_choice")->set("name", JsonValue::make_string("_Read"));
+    expected = body;
+    expect_mapping_names(expected, {"__Read", "_Skill", "tool_search"});
+    check_body(body, expected);
+    for (size_t i = 0; i < 2; ++i) {
+        body = mapping_body();
+        body.set("tools", JsonValue::make_array());
+        add_mapping_tools(body, {original_names[i], "tool_search", "cpa_tool_search"});
+        expected = body;
+        expected.find("tools")->as_array()[0].set("name", JsonValue::make_string(mapped_names[i]));
+        expected.find("messages")->as_array()[1].find("content")->as_array()[i].set("name", JsonValue::make_string(mapped_names[i]));
+        check_body(body, expected);
+        const std::string other = i == 0 ? "_Skill" : "_Read";
+        check_gpt_response_body(*f.core, "fields-" + std::to_string(seq),
+            "{\"content\":[{\"type\":\"tool_use\",\"name\":\"" + other + "\"}]}", false);
+    }
+    body.set("tools", JsonValue::make_array());
+    add_mapping_tools(body, {"read", "SKILL", "Toolsearch", "Edit"});
+    const auto raw = json_stringify(body);
+    check_gpt_request_passthrough(mapping_request(f, "none", raw), raw);
+}
+
+std::string mapping_reply(const MappingNames& names) {
+    using namespace xctf;
+    JsonValue root, block;
+    CHECK(json_parse(R"({"content":[{"type":"text","text":"data: _Read\n_Skill","name":"_Read"}]})", root));
+    CHECK(json_parse(R"({"type":"tool_use","input":{"name":"_Skill","path":"data:abc"},"tool_use_id":"_Read"})", block));
+    for (size_t i = 0; i < names.size(); ++i) {
+        block.set("id", JsonValue::make_string("toolu_" + std::to_string(i)));
+        block.set("call_id", JsonValue::make_string("call_" + std::to_string(i)));
+        block.set("name", JsonValue::make_string(names[i]));
+        root.find("content")->as_array().push_back(block);
+    }
+    return json_stringify(root);
+}
+
+void test_gpt_tool_mapping_routes() {
+    using namespace xctf;
+    ZeroConfigFixture f(mapping_providers, {"gpt-6.1-sol"}, true, false, 95, 40);
+    CHECK_EQ(f.catalog.providers.size(), size_t(3));
+    if (f.catalog.providers.size() != 3) return;
+    auto update = [&](bool enable) {
+        auto state = management_call(*f.core, "GET", "/state");
+        auto* revision = state.body.find("ui_revision");
+        CHECK(revision != nullptr);
+        if (!revision) return;
+        JsonValue patch = JsonValue::make_object(), sites = JsonValue::make_array();
+        patch.set("ui_revision", *revision);
+        for (size_t i : {0, 1}) sites.as_array().push_back(JsonValue::make_string(public_provider_key(f.catalog.providers[i].provider_key)));
+        patch.set("gpt_compat_sites", std::move(sites));
+        patch.set("gpt_client_compat", JsonValue::make_bool(enable));
+        CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &patch).status, 200);
+    };
+    auto body = mapping_body();
+    body.set("system", JsonValue::make_string("You are Claude Code, Anthropic's official CLI for Claude."));
+    const auto raw = json_stringify(body);
+    auto expected = body;
+    expected.set("system", JsonValue::make_string("You are Codex, OpenAI's official CLI for coding."));
+    expect_mapping_names(expected, mapped_names);
+    CHECK_EQ(mapping_decoded(mapping_request(f, "builtin", raw)), json_stringify(expected));
+    update(true);
+    const auto reply = " \n" + mapping_reply(mapped_names);
+    auto passthrough = [&](std::string id, size_t site, std::string source, std::string model, std::string route = "") {
+        check_gpt_request_passthrough(mapping_request(f, id, raw, true, site, source, model, route), raw);
+        const auto logs = mapping_logs(f);
+        CHECK_EQ(mapping_response(f, id, reply, true), reply);
+        CHECK_EQ(mapping_logs(f), logs);
+    };
+    for (size_t site : {0, 1}) {
+        const auto id = "site-" + std::to_string(site);
+        if (site) expect_mapping_names(expected, {"Read", "Skill", "tool_search"});
+        CHECK_EQ(mapping_decoded(mapping_request(f, id, raw, true, site)), json_stringify(expected));
+        const auto logs = mapping_logs(f);
+        CHECK_EQ(mapping_response(f, id, reply, true), mapping_reply(site ? MappingNames{"_Read", "_Skill", "ToolSearch"} : original_names));
+        CHECK_EQ(mapping_logs(f), logs);
+    }
+    auto backup = body;
+    add_mapping_tools(backup, {"tool_search"});
+    add_mapping_tools(expected, {"tool_search"});
+    expect_mapping_names(expected, {"Read", "Skill", "cpa_tool_search"});
+    CHECK_EQ(mapping_decoded(mapping_request(f, "manual-backup", json_stringify(backup), true, 1)), json_stringify(expected));
+    CHECK_EQ(mapping_response(f, "manual-backup", mapping_reply(occupied_names), true), mapping_reply({"__Read", "__Skill", "ToolSearch"}));
+    passthrough("other", 2, "claude", "gpt-6.1-sol");
+    passthrough("source", 0, "openai", "gpt-6.1-sol");
+    passthrough("model", 0, "claude", "other-model", "other-model");
+    passthrough("mismatch", 0, "claude", "gpt-6.1-sol-extra");
+
+    auto long_body = mapping_body(95);
+    long_body.set("system", *body.find("system"));
+    long_body.find("messages")->as_array()[3].find("content")->as_array()[0].set("name", JsonValue::make_string("_Read"));
+    const auto long_raw = json_stringify(long_body);
+    const auto fold = fold_request_body("claude", long_raw, PluginConfig{});
+    CHECK(fold.status == FoldStatus::Folded);
+    if (fold.status != FoldStatus::Folded || !json_parse(fold.body, expected)) { CHECK(false); return; }
+    expect_mapping_names(expected, mapped_names);
+    expected.set("system", JsonValue::make_string("You are Codex, OpenAI's official CLI for coding."));
+    CHECK_EQ(mapping_decoded(mapping_request(f, "long", long_raw)), json_stringify(expected));
+    add_mapping_tools(long_body, {"tool_search", "cpa_tool_search"});
+    const auto conflict = json_stringify(long_body);
+    const auto logs = mapping_logs(f);
+    CHECK_EQ(mapping_decoded(mapping_request(f, "both", conflict)), conflict);
+    check_mapping_warning(f, logs, conflict);
+    check_gpt_response_body(*f.core, "both", reply, false);
+    update(false);
+    CHECK_EQ(mapping_decoded(mapping_request(f, "off-fold", long_raw)), fold.body);
+    passthrough("off", 0, "claude", "gpt-6.1-sol");
+    passthrough("off-manual", 1, "claude", "gpt-6.1-sol");
+}
+
+void test_gpt_tool_mapping_roundtrip() {
+    using namespace xctf;
+    ZeroConfigFixture f(mapping_providers);
+    for (int mode : {0, 1, 2}) {
+        auto body = mapping_body(mode == 2 ? 2 : 1);
+        auto names = mapped_names;
+        if (mode == 1) {
+            add_mapping_tools(body, mapped_names);
+            names = occupied_names;
+        } else if (mode == 2) {
+            auto& old = body.find("messages")->as_array()[1].find("content")->as_array();
+            for (size_t i = 0; i < 3; ++i) old[i].set("name", JsonValue::make_string(mapped_names[i]));
+            names = {"__Read", "__Skill", "tool_search"};
+        }
+        auto expected = body;
+        expect_mapping_names(expected, names);
+        auto reply = [&](const MappingNames& trio) {
+            auto all = trio;
+            all.insert(all.end(), {"Grep", "Read", "Skill", "ToolSearch", mode ? "_Read" : "__Read", mode ? "_Skill" : "__Skill"});
+            JsonValue decoded;
+            CHECK(json_parse(mapping_reply(all), decoded));
+            for (const char* type : {"server_tool_use", "mcp_tool_use"}) {
+                for (size_t i = 0; i < 3; ++i) {
+                    JsonValue block = JsonValue::make_object();
+                    block.set("type", JsonValue::make_string(type));
+                    block.set("name", JsonValue::make_string(i == 2 ? trio[i] : names[i]));
+                    decoded.find("content")->as_array().push_back(std::move(block));
+                }
+            }
+            return json_stringify(decoded);
+        };
+        const auto wire = reply(names), restored = reply(original_names);
+        auto start = [](const std::string& name) {
+            return "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"" + name +
+                R"(","id":"toolu_Skill","input":{"path":"data:abc","name":"_Skill"}}})";
+        };
+        auto frames = [&](const MappingNames& trio, const std::string& message) {
+            std::string s;
+            for (const auto& name : trio) s += "event: content_block_start\r\ndata: " + start(name) + "\r\n\r\n";
+            return s + "data:" + message + "\n\ndata: {\"type\":\"input_json_delta\",\"name\":\"_Read\"}\n\ndata: [DONE]\n\n";
+        };
+        for (bool stream : {false, true}) {
+            const auto id = "round-" + std::to_string(mode) + (stream ? "-stream" : "-body");
+            CHECK_EQ(mapping_decoded(mapping_request(f, id, json_stringify(body), stream)), json_stringify(expected));
+            const auto logs = mapping_logs(f);
+            CHECK_EQ(mapping_response(f, id, " \n" + wire, stream), restored);
+            if (stream) {
+                CHECK_EQ(mapping_response(f, id, "\t" + start(names[0]), true), start("Read"));
+                CHECK_EQ(mapping_response(f, id, frames(names, wire), true), frames(original_names, restored));
+            }
+            CHECK_EQ(mapping_logs(f), logs);
+        }
+    }
+}
+
+struct MappingHook {
+    std::function<void()>& slot;
+    MappingHook(std::function<void()>& target, std::function<void()> fn) : slot(target) { slot = std::move(fn); }
+    ~MappingHook() { slot = {}; }
+};
+
+struct MappingRpcResult {
+    int rc = -1;
+    std::string out;
+    std::string checked() const {
+        xctf::JsonValue env;
+        CHECK_EQ(rc, 0);
+        CHECK(xctf::json_parse(out, env) && env.find("ok") && env.find("ok")->is_bool() && env.find("ok")->as_bool());
+        return out;
+    }
+};
+
+// 工作线程不调用 CHECK，所有断言均在收回 future 后由主线程执行。
+MappingRpcResult mapping_worker(ZeroConfigFixture& f, const char* method, const std::string& event) {
+    MappingRpcResult result;
+    result.rc = f.core->handle_call(method, event, result.out);
+    return result;
+}
+
+std::string mapping_config(const ZeroConfigFixture& f) {
+    return "{\"schema_version\":7,\"config_yaml\":\"" + xctf::base64_encode(f.plugin) + "\"}";
+}
+
+void test_gpt_tool_mapping_isolation() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(15000);
+    ZeroConfigFixture f(mapping_providers);
+    auto body = mapping_body(), other = body;
+    add_mapping_tools(other, mapped_names);
+    const auto raw = json_stringify(body), occupied = json_stringify(other);
+    expect_mapping_names(body, mapped_names);
+    expect_mapping_names(other, occupied_names);
+    const auto first = json_stringify(body), second = json_stringify(other);
+    const auto wire = mapping_reply({"_Read", "_Skill", "tool_search", "__Read", "__Skill", "cpa_tool_search"});
+    const auto reply_a = mapping_reply({"Read", "Skill", "ToolSearch", "__Read", "__Skill", "cpa_tool_search"});
+    const auto reply_b = mapping_reply({"_Read", "_Skill", "tool_search", "Read", "Skill", "ToolSearch"});
+    auto event = [&](const char* id, const std::string& input, const char* model = "gpt-6.1-sol") {
+        return make_gpt_intercept_event(id, "claude", "route-x", model, f.auth(), input, true);
+    };
+    auto complete = [&](const std::string& outcome) {
+        mapping_rpc(f, "request.complete", "{\"RequestID\":\"A\",\"Outcome\":\"" + outcome + "\"}");
+    };
+    for (const char* outcome : {"succeeded", "failed", "canceled"}) {
+        mapping_rpc(f, "request.intercept_before", event("A", raw, "route-x"));
+        mapping_rpc(f, "request.intercept_before", event("B", occupied, "route-x"));
+        auto a = std::async(std::launch::async, mapping_worker, std::ref(f), "request.intercept_after", event("A", raw));
+        auto b = std::async(std::launch::async, mapping_worker, std::ref(f), "request.intercept_after", event("B", occupied));
+        CHECK_EQ(mapping_decoded(a.get().checked()), first);
+        CHECK_EQ(mapping_decoded(b.get().checked()), second);
+        auto rb = std::async(std::launch::async, mapping_worker, std::ref(f), "response.intercept_stream_chunk", make_gpt_response_event("B", wire, true));
+        auto ra = std::async(std::launch::async, mapping_worker, std::ref(f), "response.intercept_stream_chunk", make_gpt_response_event("A", wire, true));
+        CHECK_EQ(mapping_decoded(ra.get().checked()), reply_a);
+        CHECK_EQ(mapping_decoded(rb.get().checked()), reply_b);
+        complete(outcome);
+        complete(outcome);
+        CHECK_EQ(mapping_response(f, "A", wire, true), wire);
+        CHECK_EQ(mapping_response(f, "unknown", wire, false), wire);
+        CHECK_EQ(mapping_response(f, "B", wire, true), reply_b);
+    }
+    auto retry = [&](const std::string& input, const char* model = "gpt-6.1-sol") {
+        return mapping_rpc(f, "request.intercept_after", event("A", input, model));
+    };
+    CHECK_EQ(mapping_decoded(mapping_request(f, "A", raw, true)), first);
+    CHECK_EQ(mapping_decoded(retry(occupied)), second);
+    CHECK_EQ(mapping_response(f, "A", wire, true), reply_b);
+    check_gpt_request_passthrough(retry(raw, "other-model"), raw);
+    CHECK_EQ(mapping_response(f, "A", wire, true), wire);
+    CHECK_EQ(mapping_decoded(retry(raw)), first);
+    auto conflict = mapping_body();
+    add_mapping_tools(conflict, {"tool_search", "cpa_tool_search"});
+    CHECK_EQ(mapping_decoded(retry(json_stringify(conflict))), json_stringify(conflict));
+    CHECK_EQ(mapping_response(f, "A", wire, false), wire);
+
+    for (int mode : {0, 1, 2}) {
+        bool hit = false;
+        MappingHook hook(gpt_commit_hook, [&] {
+            hit = true;
+            if (mode == 0) complete("succeeded");
+            else if (mode == 1) CHECK_EQ(mapping_decoded(mapping_request(f, "A", occupied, true)), second);
+            else CHECK_EQ(mapping_decoded(retry(occupied)), second);
+        });
+        const auto late = mapping_request(f, "A", raw, true);
+        CHECK(hit);
+        check_gpt_request_passthrough(late, raw);
+        CHECK_EQ(mapping_response(f, "A", wire, true), mode == 0 ? wire : reply_b);
+    }
+    // CPA 8.1.15 在非流回调及流头（-1）带回实际执行请求，后续流块不再携带。
+    auto evidence = [&](const std::string& executed, bool header) {
+        JsonValue msg;
+        CHECK(json_parse(make_gpt_response_event("A", wire, header, -1), msg));
+        msg.set("RequestBody", JsonValue::make_string(base64_encode(executed)));
+        if (header) msg.set("Body", JsonValue::make_null());
+        return mapping_rpc(f, header ? "response.intercept_stream_chunk" : "response.intercept_after", json_stringify(msg));
+    };
+    auto reload = [&] { mapping_rpc(f, "plugin.reconfigure", mapping_config(f)); };
+    CHECK_EQ(mapping_decoded(mapping_request(f, "A", occupied)), second);
+    reload();
+    CHECK_EQ(mapping_decoded(evidence(first, false)), wire);
+    CHECK_EQ(mapping_decoded(evidence(second, false)), reply_b);
+    complete("succeeded");
+    CHECK_EQ(mapping_decoded(evidence(second, false)), wire);
+    for (bool mid_stream : {false, true}) {
+        CHECK_EQ(mapping_decoded(mapping_request(f, "A", occupied, true)), second);
+        if (!mid_stream) {
+            reload();
+            evidence(first, true);
+            CHECK_EQ(mapping_response(f, "A", wire, true), wire);
+        }
+        evidence(second, true);
+        if (mid_stream) {
+            CHECK_EQ(mapping_response(f, "A", wire, true), reply_b);
+            reload();
+        }
+        CHECK_EQ(mapping_response(f, "A", wire, true), reply_b);
+        CHECK_EQ(mapping_decoded(retry(raw)), first);
+        reload();
+        evidence(second, true);
+        CHECK_EQ(mapping_response(f, "A", wire, true), wire);
+        evidence(first, true);
+        CHECK_EQ(mapping_response(f, "A", wire, true), reply_a);
+        complete("canceled");
+        CHECK_EQ(mapping_response(f, "A", wire, true), wire);
+    }
+    // 仅有旧 ToolSearch 映射时，即使宿主带回执行请求也仍按原重配契约清除。
+    const auto old = json_stringify(make_gpt_compat_body());
+    const auto search_only = mapping_decoded(mapping_request(f, "A", old));
+    CHECK(search_only.find("tool_search") != std::string::npos);
+    reload();
+    CHECK_EQ(mapping_decoded(evidence(search_only, false)), wire);
+    for (const std::string method : {"plugin.reconfigure", "plugin.quiesce", "plugin.shutdown"}) {
+        ZeroConfigFixture local(mapping_providers);
+        CHECK_EQ(mapping_decoded(mapping_request(local, "clear", raw)), first);
+        mapping_rpc(local, method.c_str(), method == "plugin.reconfigure" ? mapping_config(local) : "{}");
+        CHECK_EQ(mapping_response(local, "clear", wire, false), wire);
+    }
+}
+
+void test_gpt_tool_mapping_failures() {
+    using namespace xctf;
+    ZeroConfigFixture f(mapping_providers);
+    const auto raw = json_stringify(mapping_body());
+    const auto wire = mapping_reply(mapped_names);
+    const auto normal = mapping_reply(original_names);
+    auto request = [&](const std::string& text) { return mapping_request(f, "error", text, true); };
+    JsonValue bad;
+    CHECK(json_parse(make_gpt_intercept_event("error", "claude", "route-x", "gpt-6.1-sol", f.auth(), raw), bad));
+    bad.set("Body", JsonValue::make_string("%%%"));
+    mapping_rpc(f, "request.intercept_before", make_gpt_intercept_event("error", "claude", "route-x", "route-x", f.auth(), raw));
+    auto logs = mapping_logs(f);
+    const auto out = mapping_rpc(f, "request.intercept_after", json_stringify(bad));
+    CHECK(out.find("\"Body\"") == std::string::npos);
+    check_mapping_warning(f, logs, "%%%");
+    for (const std::string invalid : {u8"{私有标记", R"({"tools":[1]})", R"({"tools":[{"name":"Read"}],"tool_choice":42})"}) {
+        logs = mapping_logs(f);
+        CHECK_EQ(mapping_decoded(request(invalid)), invalid);
+        check_mapping_warning(f, logs, invalid);
+        CHECK_EQ(mapping_response(f, "error", wire, false), wire);
+    }
+    auto expected = mapping_body();
+    expect_mapping_names(expected, mapped_names);
+    CHECK_EQ(mapping_decoded(request(raw)), json_stringify(expected));
+    const auto mixed = "data: " + wire + u8"\n\ndata: {私有标记\n\n";
+    for (const auto& invalid : MappingNames{R"({"content":123})", "data: {\"content\":[", "]}", mixed}) {
+        logs = mapping_logs(f);
+        CHECK_EQ(mapping_response(f, "error", invalid, invalid.front() != '{'), invalid);
+        check_mapping_warning(f, logs, invalid);
+        CHECK_EQ(mapping_response(f, "error", wire, true), normal);
+    }
+    const auto partial = restore_gpt_compat_response(mixed, {{"_Read", "Read"}}, true);
+    CHECK(!partial.error.empty() && !partial.changed);
+    CHECK_EQ(partial.body, mixed);
+    for (int mode : {0, 1, 2}) {
+        CHECK_EQ(mapping_decoded(request(raw)), json_stringify(expected));
+        logs = mapping_logs(f);
+        bool hit = false;
+        {
+            MappingHook hook(gpt_commit_hook, [&] { hit = true; throw std::runtime_error(u8"私有标记"); });
+            try {
+                const auto result = mode == 0 ? mapping_decoded(request(raw)) : mapping_response(f, "error", wire, mode == 2);
+                CHECK_EQ(result, mode == 0 ? raw : wire);
+            } catch (...) { CHECK(false); }
+        }
+        CHECK(hit);
+        check_mapping_warning(f, logs, mode == 0 ? raw : wire);
+        CHECK_EQ(mapping_response(f, "error", wire, true), mode == 0 ? wire : normal);
+    }
+}
+
 void test_gpt_compat_nonstream_response_failure_passthrough() {
     using namespace xctf;
     const std::string providers = R"(api-keys:
@@ -7547,6 +8067,67 @@ struct RefreshTestGate {
         }
     }
 };
+
+void test_gpt_tool_mapping_reconfigure_windows() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);
+    const auto wire = mapping_reply(mapped_names);
+    const auto simple = json_stringify(mapping_body());
+    auto expected = mapping_body();
+    expect_mapping_names(expected, mapped_names);
+    for (int mode : {0, 1, 2, 3}) {
+        // 0/3：提交时重配尚未应用；1：重配已应用；2：在重配间隙取得请求快照。
+        const bool fold = mode == 3;
+        ZeroConfigFixture f(mapping_providers, fold ? MappingNames{"gpt-6.1-sol"} : MappingNames{}, false, false, 95, 40);
+        CHECK_EQ(mapping_decoded(mapping_request(f, "warm", simple)), json_stringify(expected));
+        const auto raw = fold ? json_stringify(mapping_body(95)) : simple;
+        mapping_rpc(f, "request.intercept_before", make_gpt_intercept_event("late", "claude", "route-x", "route-x", f.auth(), raw));
+        const auto event = make_gpt_intercept_event("late", "claude", "route-x", "gpt-6.1-sol", f.auth(), raw);
+        RefreshTestGate p, r;
+        auto publish = [&] {
+            MappingHook hook(gpt_commit_hook, [&] { p.block_once(); });
+            return mapping_worker(f, "request.intercept_after", event);
+        };
+        auto reconfigure = [&] {
+            MappingHook hook(gpt_lifecycle_hook, [&] { r.block_once(); });
+            return mapping_worker(f, "plugin.reconfigure", mapping_config(f));
+        };
+        auto entered = [](RefreshTestGate& gate) {
+            const bool ready = gate.entered_signal.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+            CHECK(ready);
+            return ready;
+        };
+        std::future<MappingRpcResult> pending, reload;
+        if (mode == 2) {
+            reload = std::async(std::launch::async, reconfigure);
+            if (entered(r)) pending = std::async(std::launch::async, publish);
+        } else {
+            pending = std::async(std::launch::async, publish);
+            if (entered(p)) reload = std::async(std::launch::async, reconfigure);
+        }
+        if (!pending.valid() || !reload.valid() || !entered(mode == 2 ? p : r)) {
+            p.release.set_value(); r.release.set_value();
+            if (pending.valid()) pending.get().checked();
+            if (reload.valid()) reload.get().checked();
+            return;
+        }
+        auto apply = [&] { r.release.set_value(); reload.get().checked(); };
+        if (mode == 1 || mode == 2) apply();
+        p.release.set_value();
+        const auto out = pending.get().checked();
+        if (fold) {
+            const auto ref = fold_request_body("claude", raw, PluginConfig{});
+            CHECK(ref.status == FoldStatus::Folded);
+            CHECK(mapping_decoded(out) == ref.body);
+        } else check_gpt_request_passthrough(out, raw);
+        CHECK_EQ(mapping_response(f, "late", wire, false), wire);
+        if (reload.valid()) apply();
+        CHECK(!p.timed_out && !r.timed_out);
+        CHECK(wait_for_gpt_compat_ready(f, f.auth(), "route-x", "gpt-6.1-sol", simple, 200));
+        CHECK_EQ(mapping_decoded(mapping_request(f, "fresh", simple)), json_stringify(expected));
+        CHECK_EQ(mapping_response(f, "fresh", wire, false), mapping_reply(original_names));
+    }
+}
 
 void test_zero_config_manual_refresh_waits_for_reconfigure() {
     using namespace xctf;
@@ -8341,7 +8922,7 @@ void test_panel_html_zero_config_and_auth_contract() {
              u8"已配置折叠的供应商", u8"修改模型", u8"删除", u8"自动收录",
              u8"修改生效模型", u8"折叠触发设置", u8"触发轮数", u8"保留轮数",
              u8"保存参数", u8"触发自动收录", u8"触发记录（最近 50 条）", u8"清空记录",
-             u8"插件版本 v0.7.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
+             u8"插件版本 v0.8.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
              u8"手动追加站点", u8"添加手动站点", u8"移除手动站点", u8"保存手动站点", u8"失效",
              u8"添加", u8"恢复默认", u8"保存兼容设置", u8"删除该句",
              u8"确认保存至磁盘", u8"刷新采用磁盘最新状态",
@@ -8963,6 +9544,12 @@ int main(int argc, char* argv[]) {
         TEST_CASE(test_rpc_intercept_after_host_routing_and_cache),
         TEST_CASE(test_rpc_cache_invalidation_generation_interleaving),
         TEST_CASE(test_rpc_selected_auth_id_exact_match),
+        TEST_CASE(test_gpt_tool_mapping_request),
+        TEST_CASE(test_gpt_tool_mapping_routes),
+        TEST_CASE(test_gpt_tool_mapping_roundtrip),
+        TEST_CASE(test_gpt_tool_mapping_isolation),
+        TEST_CASE(test_gpt_tool_mapping_failures),
+        TEST_CASE(test_gpt_tool_mapping_reconfigure_windows),
         TEST_CASE(test_gpt_compat_request_response_rpc),
         TEST_CASE(test_gpt_compat_nonstream_response_failure_passthrough),
         TEST_CASE(test_gpt_compat_settings_persistence_and_failure),

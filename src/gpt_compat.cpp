@@ -3,6 +3,7 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace xctf {
 namespace {
@@ -71,109 +72,114 @@ bool replace_message_system_text(JsonValue& messages,
     return changed;
 }
 
-bool inspect_tools(JsonValue& root, std::string& alias, bool& has_tool_search, std::string& error) {
-    const auto* tools = root.find("tools");
-    if (tools && !tools->is_array()) {
+bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliases& aliases,
+                              std::string& error) {
+    auto* tools = root.find("tools");
+    if (!tools) return true;
+    if (!tools->is_array()) {
         error = "tools must be an array";
         return false;
     }
-    bool occupied_primary = false;
-    bool occupied_backup = false;
-    if (tools) {
-        for (const auto& tool : tools->as_array()) {
-            if (!tool.is_object()) {
-                error = "tool must be an object";
-                return false;
-            }
-            const auto* name = tool.find("name");
-            if (!name || !name->is_string()) continue;
-            if (name->as_string() == kToolSearch) has_tool_search = true;
-            if (name->as_string() == kPrimaryAlias) occupied_primary = true;
-            if (name->as_string() == kBackupAlias) occupied_backup = true;
+    std::unordered_set<std::string> occupied;
+    std::vector<JsonValue*> names;
+    auto collect = [&](JsonValue& object) {
+        auto* name = object.find("name");
+        if (name && name->is_string()) {
+            occupied.insert(name->as_string());
+            names.push_back(name);
+        }
+    };
+    for (auto& tool : tools->as_array()) {
+        if (!tool.is_object()) {
+            error = "tool must be an object";
+            return false;
+        }
+        collect(tool);
+    }
+
+    // 只有声明能触发映射。ToolSearch 的主备名称也仅按声明判断占用。
+    GptToolAliases forward;
+    if (occupied.count("ToolSearch")) {
+        if (!occupied.count("tool_search")) forward.emplace(kToolSearch, kPrimaryAlias);
+        else if (!occupied.count("cpa_tool_search")) forward.emplace(kToolSearch, kBackupAlias);
+        else {
+            error = "tool search aliases are both occupied";
+            return false;
         }
     }
-    if (!has_tool_search) return true;
-    if (!occupied_primary) alias = std::string(kPrimaryAlias);
-    else if (!occupied_backup) alias = std::string(kBackupAlias);
-    else {
-        error = "tool search aliases are both occupied";
-        return false;
-    }
-    return true;
-}
+    const bool read = built_in_site && occupied.count("Read");
+    const bool skill = built_in_site && occupied.count("Skill");
+    if (!read && !skill && forward.empty()) return true;
 
-bool rewrite_named_references(JsonValue& root, std::string_view alias, std::string& error) {
-    auto* choice = root.find("tool_choice");
-    if (choice) {
-        if (choice->is_object()) {
-            auto* name = choice->find("name");
-            if (name && name->is_string() && name->as_string() == kToolSearch)
-                *name = JsonValue::make_string(std::string(alias));
-        } else if (!choice->is_string()) {
+    // 仅收集结构化引用，历史已撤下的工具也占名。改写前不改变 JSON 容器结构。
+    if (auto* choice = root.find("tool_choice")) {
+        if (choice->is_object()) collect(*choice);
+        else if (!choice->is_string()) {
             error = "tool_choice must be an object or string";
             return false;
         }
     }
-    auto* tools = root.find("tools");
-    if (tools) {
-        for (auto& tool : tools->as_array()) {
-            auto* name = tool.find("name");
-            if (name && name->is_string() && name->as_string() == kToolSearch)
-                tool.set("name", JsonValue::make_string(std::string(alias)));
-        }
-    }
-    auto* messages = root.find("messages");
-    if (messages && messages->is_array()) {
+    if (auto* messages = root.find("messages")) {
         for (auto& message : messages->as_array()) {
-            if (!message.is_object()) continue;
             auto* content = message.find("content");
             if (!content || !content->is_array()) continue;
             for (auto& block : content->as_array()) {
                 if (!block.is_object()) continue;
                 const auto* type = block.find("type");
-                auto* name = block.find("name");
-                if (type && type->is_string() && type->as_string() == "tool_use" &&
-                    name && name->is_string() && name->as_string() == kToolSearch)
-                    block.set("name", JsonValue::make_string(std::string(alias)));
+                if (type && type->is_string() && type->as_string() == "tool_use") collect(block);
             }
         }
     }
+    auto assign_alias = [&](const std::string& original) {
+        std::string alias = "_" + original;
+        while (!occupied.insert(alias).second) alias.insert(alias.begin(), '_');
+        forward.emplace(original, std::move(alias));
+    };
+    if (read) assign_alias("Read");
+    if (skill) assign_alias("Skill");
+    for (auto* name : names) {
+        const auto it = forward.find(name->as_string());
+        if (it != forward.end()) *name = JsonValue::make_string(it->second);
+    }
+    for (const auto& item : forward) aliases.emplace(item.second, item.first);
     return true;
 }
 
-bool restore_tool_use_name(JsonValue& block, std::string_view alias) {
+bool restore_tool_use_name(JsonValue& block, const GptToolAliases& aliases) {
     if (!block.is_object()) return false;
     const auto* type = block.find("type");
     auto* name = block.find("name");
-    if (!type || !type->is_string() || !name || !name->is_string() || name->as_string() != alias) return false;
-    if (type->as_string() != "tool_use" && type->as_string() != "server_tool_use" &&
-        type->as_string() != "mcp_tool_use") return false;
-    *name = JsonValue::make_string(std::string(kToolSearch));
+    if (!type || !type->is_string() || !name || !name->is_string()) return false;
+    const auto it = aliases.find(name->as_string());
+    if (it == aliases.end()) return false;
+    if (type->as_string() != "tool_use" && (it->second != kToolSearch ||
+        (type->as_string() != "server_tool_use" && type->as_string() != "mcp_tool_use"))) return false;
+    *name = JsonValue::make_string(it->second);
     return true;
 }
 
-bool restore_json_tool_name(JsonValue& root, std::string_view alias, bool stream_event) {
+bool restore_json_tool_name(JsonValue& root, const GptToolAliases& aliases, bool stream_event) {
     if (!root.is_object()) return false;
     if (stream_event) {
         const auto* type = root.find("type");
         auto* content_block = root.find("content_block");
         if (type && type->is_string() && type->as_string() == "content_block_start")
-            return content_block && restore_tool_use_name(*content_block, alias);
+            return content_block && restore_tool_use_name(*content_block, aliases);
     }
     auto* content = root.find("content");
     if (!content || !content->is_array()) return false;
     bool changed = false;
-    for (auto& block : content->as_array()) changed = restore_tool_use_name(block, alias) || changed;
+    for (auto& block : content->as_array()) changed = restore_tool_use_name(block, aliases) || changed;
     return changed;
 }
 
-GptCompatResult restore_sse_response(std::string_view raw_body, std::string_view alias) {
+GptCompatResult restore_sse_response(std::string_view raw_body, const GptToolAliases& aliases) {
     GptCompatResult result;
     result.body = std::string(raw_body);
     std::string output;
     output.reserve(raw_body.size());
     size_t cursor = 0;
-    bool found_data = false;
+    bool found_data = false, any_changed = false;
     while (cursor < raw_body.size()) {
         const size_t nl = raw_body.find('\n', cursor);
         const size_t line_end = nl == std::string_view::npos ? raw_body.size() : nl;
@@ -192,13 +198,13 @@ GptCompatResult restore_sse_response(std::string_view raw_body, std::string_view
                     result.error = "invalid SSE data event";
                     return result;
                 }
-                const bool changed = restore_json_tool_name(event, alias, true);
+                const bool changed = restore_json_tool_name(event, aliases, true);
                 output.append(raw_body.substr(cursor, payload - cursor));
                 output.append(changed ? json_stringify(event) : std::string(data));
                 const size_t data_end = payload + data.size();
                 output.append(raw_body.substr(data_end, full_end - data_end));
                 cursor = full_end;
-                result.changed = result.changed || changed;
+                any_changed = any_changed || changed;
                 continue;
             }
         }
@@ -209,6 +215,7 @@ GptCompatResult restore_sse_response(std::string_view raw_body, std::string_view
         result.error = "invalid SSE response chunk";
         return result;
     }
+    result.changed = any_changed;
     result.body = std::move(output);
     return result;
 }
@@ -228,7 +235,8 @@ std::vector<GptIdentityReplacement> default_gpt_identity_replacements() {
 
 GptCompatResult rewrite_gpt_compat_request(
     std::string_view raw_body,
-    const std::vector<GptIdentityReplacement>& replacements) {
+    const std::vector<GptIdentityReplacement>& replacements,
+    bool built_in_site) {
     GptCompatResult result;
     result.body = std::string(raw_body);
     JsonValue root;
@@ -255,20 +263,8 @@ GptCompatResult rewrite_gpt_compat_request(
         }
         changed = changed || message_changed;
     }
-    bool has_tool_search = false;
-    if (!inspect_tools(root, result.tool_alias, has_tool_search, error)) {
-        result.error = error;
-        result.tool_alias.clear();
-        return result;
-    }
-    if (has_tool_search) {
-        if (!rewrite_named_references(root, result.tool_alias, error)) {
-            result.error = error;
-            result.tool_alias.clear();
-            return result;
-        }
-        changed = true;
-    }
+    if (!rewrite_named_references(root, built_in_site, result.tool_aliases, result.error)) return result;
+    changed = changed || !result.tool_aliases.empty();
     if (changed) {
         result.body = json_stringify(root);
         result.changed = true;
@@ -278,13 +274,14 @@ GptCompatResult rewrite_gpt_compat_request(
 
 GptCompatResult restore_gpt_compat_response(
     std::string_view raw_body,
-    std::string_view tool_alias,
+    const GptToolAliases& aliases,
     bool stream_chunk) {
     GptCompatResult result;
     result.body = std::string(raw_body);
-    if (tool_alias.empty()) return result;
-    if (stream_chunk && raw_body.find("data:") != std::string_view::npos) {
-        return restore_sse_response(raw_body, tool_alias);
+    if (aliases.empty()) return result;
+    if (stream_chunk) {
+        const auto first = raw_body.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos || raw_body[first] != '{') return restore_sse_response(raw_body, aliases);
     }
     JsonValue root;
     if (!json_parse(raw_body, root) || !root.is_object()) {
@@ -298,7 +295,7 @@ GptCompatResult restore_gpt_compat_response(
             return result;
         }
     }
-    result.changed = restore_json_tool_name(root, tool_alias, stream_chunk);
+    result.changed = restore_json_tool_name(root, aliases, stream_chunk);
     if (result.changed) result.body = json_stringify(root);
     return result;
 }

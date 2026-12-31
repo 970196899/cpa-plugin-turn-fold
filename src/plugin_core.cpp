@@ -16,6 +16,10 @@
 #include "sha256.hpp"
 
 namespace xctf {
+#ifdef XCTF_TESTING
+void test_gpt_before_commit();
+void test_gpt_after_lifecycle_advance();
+#endif
 
 namespace {
 
@@ -24,6 +28,29 @@ std::string make_ok_envelope(const JsonValue& result) {
     env.set("ok", JsonValue::make_bool(true));
     env.set("result", result);
     return json_stringify(env);
+}
+
+std::string make_body_envelope(std::string_view body, std::string* digest = nullptr) {
+    JsonValue result = JsonValue::make_object();
+    auto encoded = base64_encode(body);
+    if (digest) *digest = sha256_hex(encoded);
+    result.set("Body", JsonValue::make_string(std::move(encoded)));
+    return make_ok_envelope(result);
+}
+
+bool try_restore_response(std::string_view raw, const GptToolAliases& aliases, bool stream,
+                          std::string& envelope) noexcept {
+    try {
+        const auto restored = restore_gpt_compat_response(raw, aliases, stream);
+        if (!restored.error.empty()) return false;
+#ifdef XCTF_TESTING
+        if (!aliases.empty()) test_gpt_before_commit();
+#endif
+        envelope = make_body_envelope(restored.body);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::string make_ok_empty_envelope() {
@@ -511,7 +538,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string(u8"破除百限"));
-    meta.set("Version", JsonValue::make_string("0.7.0"));
+    meta.set("Version", JsonValue::make_string("0.8.0"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
@@ -590,6 +617,9 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
         }
     }
     if (entry_cancel) entry_cancel->cancel();
+#ifdef XCTF_TESTING
+    if (local) test_gpt_after_lifecycle_advance();
+#endif
     std::string yaml_text;
     ScopedStringZero yaml_guard(yaml_text);
     std::string callback_id;
@@ -658,7 +688,8 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
             local_config_ = std::move(rules_config);
             registered_ = true;
             for (auto& entry : route_contexts_) {
-                entry.second.gpt_tool_alias.clear();
+                // 重配使普通回调失效；已发出新增别名的请求只能凭宿主回传的执行请求继续还原。
+                if (entry.second.gpt_request_digest.empty()) entry.second.gpt_tool_aliases.clear();
                 entry.second.gpt_compat_applied = false;
             }
             req_config_ = std::move(new_req_cfg);
@@ -812,18 +843,35 @@ int PluginCore::handle_intercept_stream_chunk(std::string_view request, std::str
     }
     std::string request_id;
     std::string callback_id;
-    std::string alias;
+    GptToolAliases aliases;
     const auto* id = req.find("RequestID");
     if (id && id->is_string()) request_id = id->as_string();
     if (const auto* cb = req.find("host_callback_id"); cb && cb->is_string()) callback_id = cb->as_string();
+    const auto* idx = req.find("ChunkIndex");
+    int64_t chunk_index = -2;
+    const bool indexed = idx && idx->as_int64(chunk_index);
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        const auto idx = req.find("ChunkIndex");
-        int64_t chunk_index = -1;
+        std::unique_lock<std::mutex> lk(mu_);
         auto it = route_contexts_.find(request_id);
         if (it != route_contexts_.end()) {
-            if (idx && idx->as_int64(chunk_index) && chunk_index >= 0) it->second.has_emitted_stream_chunk = true;
-            alias = it->second.gpt_tool_alias;
+            if (indexed && chunk_index >= 0) it->second.has_emitted_stream_chunk = true;
+            // Schema 7 只在流头回传实际请求。锁外计算摘要，回锁后核对仍是同一次尝试。
+            if (indexed && chunk_index == -1 && !it->second.gpt_request_digest.empty()) {
+                const auto seq = it->second.entry_seq;
+                const auto attempt = it->second.after_auth_count;
+                lk.unlock();
+                const auto* executed = req.find("RequestBody");
+                const auto digest = executed && executed->is_string() ? sha256_hex(executed->as_string()) : std::string();
+                lk.lock();
+                it = route_contexts_.find(request_id);
+                if (it == route_contexts_.end() || it->second.entry_seq != seq || it->second.after_auth_count != attempt) {
+                    response_envelope = make_ok_empty_envelope();
+                    return 0;
+                }
+                it->second.gpt_stream_verified = !digest.empty() && digest == it->second.gpt_request_digest;
+            }
+            if (it->second.gpt_compat_applied || (indexed && chunk_index >= 0 && it->second.gpt_stream_verified))
+                aliases = it->second.gpt_tool_aliases;
         }
     }
     const auto* body = req.find("Body");
@@ -837,17 +885,10 @@ int PluginCore::handle_intercept_stream_chunk(std::string_view request, std::str
         response_envelope = make_ok_empty_envelope();
         return 0;
     }
-    const auto restored = restore_gpt_compat_response(raw_body, alias, true);
-    if (!restored.error.empty()) {
+    if (!try_restore_response(raw_body, aliases, true, response_envelope)) {
         emit_log_nothrow(callback_id, "warn", "gpt compatibility response stream restore failed; passing through");
-        JsonValue result = JsonValue::make_object();
-        result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
-        response_envelope = make_ok_envelope(result);
-        return 0;
+        response_envelope = make_body_envelope(raw_body);
     }
-    JsonValue result = JsonValue::make_object();
-    result.set("Body", JsonValue::make_string(base64_encode(restored.body)));
-    response_envelope = make_ok_envelope(result);
     return 0;
 }
 
@@ -860,13 +901,21 @@ int PluginCore::handle_response_intercept_after(std::string_view request,
     }
     std::string request_id;
     std::string callback_id;
-    std::string alias;
+    GptToolAliases aliases;
     if (const auto* id = req.find("RequestID"); id && id->is_string()) request_id = id->as_string();
     if (const auto* cb = req.find("host_callback_id"); cb && cb->is_string()) callback_id = cb->as_string();
+    std::string required_digest;
     {
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = route_contexts_.find(request_id);
-        if (it != route_contexts_.end()) alias = it->second.gpt_tool_alias;
+        if (it != route_contexts_.end()) {
+            aliases = it->second.gpt_tool_aliases;
+            if (!it->second.gpt_compat_applied) required_digest = it->second.gpt_request_digest;
+        }
+    }
+    if (!required_digest.empty()) {
+        const auto* executed = req.find("RequestBody");
+        if (!executed || !executed->is_string() || sha256_hex(executed->as_string()) != required_digest) aliases.clear();
     }
     const auto* body = req.find("Body");
     if (!body || !body->is_string()) {
@@ -879,17 +928,10 @@ int PluginCore::handle_response_intercept_after(std::string_view request,
         response_envelope = make_ok_empty_envelope();
         return 0;
     }
-    const auto restored = restore_gpt_compat_response(raw_body, alias, false);
-    if (!restored.error.empty()) {
+    if (!try_restore_response(raw_body, aliases, false, response_envelope)) {
         emit_log_nothrow(callback_id, "warn", "gpt compatibility response restore failed; passing through");
-        JsonValue result = JsonValue::make_object();
-        result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
-        response_envelope = make_ok_envelope(result);
-        return 0;
+        response_envelope = make_body_envelope(raw_body);
     }
-    JsonValue result = JsonValue::make_object();
-    result.set("Body", JsonValue::make_string(base64_encode(restored.body)));
-    response_envelope = make_ok_envelope(result);
     return 0;
 }
 
@@ -1184,6 +1226,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
     RequestConfigSnapshot cfg;
     bool matched = false;
     bool compat_matched = false;
+    bool compat_builtin = false;
     bool compat_enabled = false;
     std::vector<GptIdentityReplacement> compat_replacements;
     bool rules_mode = false;
@@ -1193,6 +1236,8 @@ int PluginCore::handle_intercept_after(std::string_view request,
     std::shared_ptr<const RuntimeMatchSnapshot> snapshot;
     std::string request_id;
     uint64_t probe_entry_seq = 0;
+    int auth_attempt = 0;
+    uint64_t applied_lifecycle = 0, started_lifecycle = 0;
     int probe_trigger_turns = 0;
 
     JsonValue req_json;
@@ -1240,11 +1285,13 @@ int PluginCore::handle_intercept_after(std::string_view request,
             auto rit = route_contexts_.find(request_id);
             if (rit != route_contexts_.end()) {
                 auto& rc = rit->second;
-                rc.gpt_tool_alias.clear();
+                rc.gpt_tool_aliases.clear();
                 rc.gpt_compat_applied = false;
+                rc.gpt_request_digest.clear();
+                rc.gpt_stream_verified = false;
                 probe_entry_seq = rc.entry_seq;
                 probe_trigger_turns = rc.entry_trigger_turns;
-                rc.after_auth_count++;
+                auth_attempt = ++rc.after_auth_count;
                 std::string cur_model = (model_value && model_value->is_string()) ? model_value->as_string() : std::string();
                 if (rc.after_auth_count > 1) {
                     if (rc.auth_id != auth_id || rc.actual_model != cur_model) {
@@ -1288,6 +1335,8 @@ int PluginCore::handle_intercept_after(std::string_view request,
         }
         rules_mode = rules_mode_;
         zero_config = zero_config_mode_;
+        applied_lifecycle = applied_local_lifecycle_;
+        started_lifecycle = lifecycle_sequence_;
         matched_generation = cache_gen_;
         cfg = req_config_;
         snapshot = active_snapshot_;
@@ -1333,6 +1382,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
                                                    model_value->as_string(), resolved) &&
                             resolved.rfind("gpt-", 0) == 0) {
                             compat_matched = true;
+                            compat_builtin = built_in_site;
                             break;
                         }
                     }
@@ -1372,7 +1422,8 @@ int PluginCore::handle_intercept_after(std::string_view request,
     ++test_body_probe.decodes;
 #endif
     if (!base64_decode(body_v->as_string(), raw_body)) {
-        if (matched) emit_log_nothrow(callback_id, "warn", "failed to base64-decode request Body; passing through", auth_index, source_format);
+        if (matched || compat_builtin)
+            emit_log_nothrow(callback_id, "warn", "failed to base64-decode request Body; passing through", auth_index, source_format);
         return passthrough();
     }
     const auto scanned = scan_request_turns(source_format, raw_body, matched ? cfg.trigger_turns : probe_trigger_turns);
@@ -1416,24 +1467,34 @@ int PluginCore::handle_intercept_after(std::string_view request,
         }
     }
 
-    std::string gpt_alias;
-    bool compat_changed = false;
+    GptCompatResult compat;
+    std::string rewritten, request_digest;
     if (compat_matched) {
-        const auto compat = rewrite_gpt_compat_request(working_body, compat_replacements);
-        if (!compat.error.empty()) {
+        const auto failed = [&] {
             emit_log_nothrow(callback_id, "warn", "gpt compatibility rewrite failed; passing through",
                              auth_index, source_format);
-            JsonValue result = JsonValue::make_object();
-            result.set("Body", JsonValue::make_string(base64_encode(raw_body)));
-            response_envelope = make_ok_envelope(result);
+            response_envelope = make_body_envelope(raw_body);
             return 0;
+        };
+        try {
+            compat = rewrite_gpt_compat_request(working_body, compat_replacements, compat_builtin);
+            if (!compat.error.empty()) return failed();
+            if (compat.changed) {
+                const bool needs_proof = zero_config && compat_builtin && std::any_of(
+                    compat.tool_aliases.begin(), compat.tool_aliases.end(), [](const auto& alias) {
+                        return alias.second == "Read" || alias.second == "Skill";
+                    });
+                rewritten = make_body_envelope(compat.body, needs_proof ? &request_digest : nullptr);
+#ifdef XCTF_TESTING
+                test_gpt_before_commit();
+#endif
+            }
+        } catch (...) {
+            return failed();
         }
-        working_body = compat.body;
-        gpt_alias = compat.tool_alias;
-        compat_changed = compat.changed;
     }
 
-    if (!folded && !compat_changed) return passthrough();
+    if (!folded && !compat.changed) return passthrough();
     {
         std::lock_guard<std::mutex> lk(mu_);
         bool stale = cache_gen_ != matched_generation || active_snapshot_ != snapshot;
@@ -1449,17 +1510,23 @@ int PluginCore::handle_intercept_after(std::string_view request,
             response_envelope = make_ok_empty_envelope();
             return 0;
         }
-        if (compat_matched) {
+        if (compat.changed) {
             auto it = route_contexts_.find(request_id);
-            if (it != route_contexts_.end()) {
-                it->second.gpt_tool_alias = gpt_alias;
-                it->second.gpt_compat_applied = compat_changed;
+            if (it == route_contexts_.end() || it->second.entry_seq != probe_entry_seq ||
+                it->second.after_auth_count != auth_attempt) return passthrough();
+            // 重配先推进代次，再应用配置并清表。两步之间取得的旧快照也不能发布别名。
+            if (!zero_config || (applied_lifecycle == started_lifecycle &&
+                started_lifecycle == lifecycle_sequence_ && applied_lifecycle == applied_local_lifecycle_)) {
+                it->second.gpt_tool_aliases.swap(compat.tool_aliases);
+                it->second.gpt_request_digest.swap(request_digest);
+                it->second.gpt_compat_applied = true;
+                response_envelope.swap(rewritten);
+                return 0;
             }
         }
     }
-    JsonValue result = JsonValue::make_object();
-    result.set("Body", JsonValue::make_string(base64_encode(working_body)));
-    response_envelope = make_ok_envelope(result);
+    if (!folded) return passthrough();
+    response_envelope = make_body_envelope(working_body);
     return 0;
 }
 
