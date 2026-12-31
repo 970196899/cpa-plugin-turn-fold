@@ -84,7 +84,7 @@ bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliase
     std::vector<JsonValue*> names;
     auto collect = [&](JsonValue& object) {
         auto* name = object.find("name");
-        if (name && name->is_string()) {
+        if (name && name->is_string() && !name->as_string().empty()) {
             occupied.insert(name->as_string());
             names.push_back(name);
         }
@@ -97,9 +97,13 @@ bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliase
         collect(tool);
     }
 
-    // 只有声明能触发映射。ToolSearch 的主备名称也仅按声明判断占用。
+    const size_t declared = names.size();
+    if (declared == 0) return true;
+
+    // 手动站点只改 ToolSearch，主备别名沿用仅按声明判断占用的规则。
     GptToolAliases forward;
-    if (occupied.count("ToolSearch")) {
+    if (!built_in_site) {
+        if (!occupied.count("ToolSearch")) return true;
         if (!occupied.count("tool_search")) forward.emplace(kToolSearch, kPrimaryAlias);
         else if (!occupied.count("cpa_tool_search")) forward.emplace(kToolSearch, kBackupAlias);
         else {
@@ -107,9 +111,6 @@ bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliase
             return false;
         }
     }
-    const bool read = built_in_site && occupied.count("Read");
-    const bool skill = built_in_site && occupied.count("Skill");
-    if (!read && !skill && forward.empty()) return true;
 
     // 仅收集结构化引用，历史已撤下的工具也占名。改写前不改变 JSON 容器结构。
     if (auto* choice = root.find("tool_choice")) {
@@ -130,13 +131,16 @@ bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliase
             }
         }
     }
-    auto assign_alias = [&](const std::string& original) {
-        std::string alias = "_" + original;
-        while (!occupied.insert(alias).second) alias.insert(alias.begin(), '_');
-        forward.emplace(original, std::move(alias));
-    };
-    if (read) assign_alias("Read");
-    if (skill) assign_alias("Skill");
+    if (built_in_site) {
+        // 仅按首次声明顺序分配，后面收集的引用只占位或复用声明的别名。
+        for (size_t i = 0; i < declared; ++i) {
+            const auto& original = names[i]->as_string();
+            if (forward.count(original)) continue;
+            std::string alias = "_" + original;
+            while (!occupied.insert(alias).second) alias.insert(alias.begin(), '_');
+            forward.emplace(original, std::move(alias));
+        }
+    }
     for (auto* name : names) {
         const auto it = forward.find(name->as_string());
         if (it != forward.end()) *name = JsonValue::make_string(it->second);

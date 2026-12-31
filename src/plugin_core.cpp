@@ -538,7 +538,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string(u8"破除百限"));
-    meta.set("Version", JsonValue::make_string("0.8.0"));
+    meta.set("Version", JsonValue::make_string("0.9.0"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));
@@ -1480,10 +1480,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
             compat = rewrite_gpt_compat_request(working_body, compat_replacements, compat_builtin);
             if (!compat.error.empty()) return failed();
             if (compat.changed) {
-                const bool needs_proof = zero_config && compat_builtin && std::any_of(
-                    compat.tool_aliases.begin(), compat.tool_aliases.end(), [](const auto& alias) {
-                        return alias.second == "Read" || alias.second == "Skill";
-                    });
+                const bool needs_proof = zero_config && compat_builtin && !compat.tool_aliases.empty();
                 rewritten = make_body_envelope(compat.body, needs_proof ? &request_digest : nullptr);
 #ifdef XCTF_TESTING
                 test_gpt_before_commit();

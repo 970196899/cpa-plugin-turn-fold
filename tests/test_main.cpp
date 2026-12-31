@@ -1783,7 +1783,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && meta->find("Name")->as_string() == u8"破除百限");
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.8.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.9.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
@@ -2341,9 +2341,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.8.0.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.9.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.8.0.dll";
+    return "build\\xingchi-turn-fold-v0.9.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2439,7 +2439,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.8.0"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.9.0"));
     const auto* name = metadata ? metadata->find("Name") : nullptr;
     CHECK(name && name->is_string() && name->as_string() == u8"破除百限");
     int64_t schema = 0;
@@ -6175,7 +6175,7 @@ void test_gpt_compat_request_response_rpc() {
     send_gpt_request(fixture, "gpt-main", "claude", "gpt-route", "gpt-6.3-astra", auth_id, raw, out);
     std::string rewritten;
     CHECK(gpt_compat_callback_body(out, rewritten));
-    JsonValue expected = make_gpt_compat_body("tool_search");
+    JsonValue expected = make_gpt_compat_body("_ToolSearch");
     expected.set("system", JsonValue::make_string(
         "You are Codex, OpenAI's official CLI for coding. Keep this suffix."));
     auto& msgs = expected.find("messages")->as_array();
@@ -6193,7 +6193,7 @@ void test_gpt_compat_request_response_rpc() {
     send_gpt_request(fixture, "gpt-top-system-array", "claude", "gpt-route", "gpt-6.3-astra",
                      auth_id, raw_array, out);
     CHECK(gpt_compat_callback_body(out, rewritten));
-    JsonValue expected_array = make_gpt_compat_body("tool_search", true);
+    JsonValue expected_array = make_gpt_compat_body("_ToolSearch", true);
     expected_array.find("system")->as_array()[0].set("text", JsonValue::make_string(
         "You are Codex, OpenAI's official CLI for coding. Top array suffix."));
     auto& array_msgs = expected_array.find("messages")->as_array();
@@ -6203,23 +6203,23 @@ void test_gpt_compat_request_response_rpc() {
         "You are an agent for Codex CLI, OpenAI's official coding CLI. Developer suffix."));
     CHECK_EQ(rewritten, json_stringify(expected_array));
 
-    const std::string response = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"tool_search","input":{}}]})";
+    const std::string response = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"_ToolSearch","input":{}}]})";
     CHECK_EQ(fixture.core->handle_call("response.intercept_after",
         make_gpt_response_event("gpt-main", response, false), out), 0);
     std::string restored;
     CHECK(gpt_compat_callback_body(out, restored));
     CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
-    CHECK(restored.find("tool_search") == std::string::npos);
+    CHECK(restored.find("_ToolSearch") == std::string::npos);
 
-    const std::string response_with_input = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"tool_search","input":{"name":"tool_search"}}]})";
+    const std::string response_with_input = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"_ToolSearch","input":{"name":"_ToolSearch"}}]})";
     CHECK_EQ(fixture.core->handle_call("response.intercept_after",
         make_gpt_response_event("gpt-main", response_with_input, false), out), 0);
     CHECK(gpt_compat_callback_body(out, restored));
     CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
-    CHECK(restored.find(R"("input":{"name":"tool_search"})") != std::string::npos);
+    CHECK(restored.find(R"("input":{"name":"_ToolSearch"})") != std::string::npos);
 
     const std::string sse_response = R"SSE(event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"tool_search","input":{}}}
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"_ToolSearch","input":{}}}
 
 )SSE";
     CHECK_EQ(fixture.core->handle_call("response.intercept_stream_chunk",
@@ -6240,8 +6240,8 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
 
     // The tool name alias must be request-scoped, including both adjacent split chunks.
     const size_t logs_before_split = fixture.host_logs.size();
-    const std::string first_chunk = R"({"name":"tool_)";
-    const std::string second_chunk = R"(search"})";
+    const std::string first_chunk = R"({"name":"_Tool)";
+    const std::string second_chunk = R"(Search"})";
     check_gpt_response_body(*fixture.core, "gpt-main", first_chunk, true, 0);
     CHECK_EQ(fixture.host_logs.size(), logs_before_split + 1);
     std::string second_out;
@@ -6265,26 +6265,25 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
     send_gpt_request(fixture, "gpt-collision", "claude", "gpt-route", "gpt-6.3-astra", auth_id, colliding, out);
     std::string fallback;
     CHECK(gpt_compat_callback_body(out, fallback));
-    JsonValue expected_backup = colliding_root;
-    expected_backup.set("system", JsonValue::make_string(
-        "You are Codex, OpenAI's official CLI for coding. Keep this suffix."));
-    auto& backup_msgs = expected_backup.find("messages")->as_array();
-    backup_msgs[0].find("content")->as_array()[0].set("text", JsonValue::make_string(
-        "You are a Codex agent, built on OpenAI's Codex agent SDK. System suffix."));
-    backup_msgs[1].find("content")->as_array()[0].set("text", JsonValue::make_string(
-        "You are an agent for Codex CLI, OpenAI's official coding CLI. Developer suffix."));
-    for (auto& tool : expected_backup.find("tools")->as_array()) {
-        if (tool.find("name") && tool.find("name")->is_string() && tool.find("name")->as_string() == "ToolSearch")
-            tool.set("name", JsonValue::make_string("cpa_tool_search"));
-    }
-    CHECK_EQ(fallback, json_stringify(expected_backup));
-    const std::string backup_response = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"cpa_tool_search","input":{}}]})";
+    // 夹具中第一个声明、指定工具及历史调用同名，其他声明独立改名。
+    auto expect_search = [&](JsonValue input, const char* alias) {
+        input.set("system", *expected.find("system"));
+        auto& history = input.find("messages")->as_array();
+        history[0] = msgs[0]; history[1] = msgs[1];
+        history[3].find("content")->as_array()[0].set("name", JsonValue::make_string(alias));
+        input.find("tool_choice")->set("name", JsonValue::make_string(alias));
+        input.find("tools")->as_array()[0].set("name", JsonValue::make_string(alias));
+        return input;
+    };
+    auto expected_collision = expect_search(colliding_root, "_tool_search");
+    expected_collision.find("tools")->as_array()[1].set("name", JsonValue::make_string("_ToolSearch"));
+    CHECK_EQ(fallback, json_stringify(expected_collision));
     CHECK_EQ(fixture.core->handle_call("response.intercept_after",
-        make_gpt_response_event("gpt-collision", backup_response, false), out), 0);
+        make_gpt_response_event("gpt-collision", response, false), out), 0);
     CHECK(gpt_compat_callback_body(out, restored));
     CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
     CHECK_EQ(fixture.core->handle_call("response.intercept_stream_chunk",
-        make_gpt_response_event("gpt-collision", backup_response, true), out), 0);
+        make_gpt_response_event("gpt-collision", response, true), out), 0);
     CHECK(gpt_compat_callback_body(out, restored));
     CHECK(restored.find(R"("name":"ToolSearch")") != std::string::npos);
     JsonValue double_collision_root = make_gpt_compat_body("cpa_tool_search");
@@ -6303,13 +6302,11 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
     send_gpt_request(fixture, "gpt-double-collision", "claude", "gpt-route", "gpt-6.3-astra", auth_id,
                      with_both_collisions, out);
     CHECK(gpt_compat_callback_body(out, fallback));
-    CHECK_EQ(fallback, with_both_collisions);
-    CHECK_EQ(fixture.host_logs.size(), logs_before_double + 1);
-    if (fixture.host_logs.size() > logs_before_double) {
-        const auto& log = fixture.host_logs.back();
-        CHECK(log.find(with_both_collisions) == std::string::npos);
-        CHECK(log.find(base64_encode(with_both_collisions)) == std::string::npos);
-    }
+    auto expected_double = expect_search(double_collision_root, "_cpa_tool_search");
+    expected_double.find("tools")->as_array()[1].set("name", JsonValue::make_string("_tool_search"));
+    expected_double.find("tools")->as_array()[2].set("name", JsonValue::make_string("_ToolSearch"));
+    CHECK_EQ(fallback, json_stringify(expected_double));
+    CHECK_EQ(fixture.host_logs.size(), logs_before_double);
 
     // Matching gates: provider identity, resolved gpt model, and Claude source are all required.
     const std::string other_auth = fixture.catalog.providers[1].credentials[0].auth_id;
@@ -6318,7 +6315,7 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
     check_gpt_request_passthrough(out, raw);
     send_gpt_request(fixture, "gpt-extra-model", "claude", "gpt-6.3-astra-extra", "gpt-6.3-astra-extra", auth_id, raw, out);
     CHECK(gpt_compat_callback_body(out, fallback));
-    CHECK(fallback.find(R"("name":"tool_search")") != std::string::npos);
+    CHECK(fallback.find(R"("name":"_ToolSearch")") != std::string::npos);
     send_gpt_request(fixture, "gpt-non-gpt-model", "claude", "claude-sonnet-4", "claude-sonnet-4", auth_id, raw, out);
     CHECK(!gpt_compat_callback_body(out, fallback));
     check_gpt_request_passthrough(out, raw);
@@ -6392,31 +6389,18 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
     CHECK(json_parse(expected_fold.body, expected_fold_json));
     expected_fold_json.set("system", JsonValue::make_string(
         "You are Codex, OpenAI's official CLI for coding."));
-    if (auto* tools = expected_fold_json.find("tools"); tools && tools->is_array()) {
-        for (auto& tool : tools->as_array()) {
-            if (tool.find("name") && tool.find("name")->is_string() && tool.find("name")->as_string() == "ToolSearch")
-                tool.set("name", JsonValue::make_string("tool_search"));
-        }
-    }
-    if (auto* choice = expected_fold_json.find("tool_choice"); choice && choice->is_object() &&
-        choice->find("name") && choice->find("name")->is_string() && choice->find("name")->as_string() == "ToolSearch")
-        choice->set("name", JsonValue::make_string("tool_search"));
-    if (auto* messages = expected_fold_json.find("messages"); messages && messages->is_array()) {
-        for (auto& message : messages->as_array()) {
-            auto* content = message.find("content");
-            if (!content || !content->is_array()) continue;
-            for (auto& block : content->as_array()) {
-                if (block.find("type") && block.find("type")->is_string() &&
-                    block.find("type")->as_string() == "tool_use" && block.find("name") &&
-                    block.find("name")->is_string() && block.find("name")->as_string() == "ToolSearch")
-                    block.set("name", JsonValue::make_string("tool_search"));
-            }
-        }
-    }
+    auto folded_alias = [&](const char* alias) {
+        auto value = expected_fold_json;
+        value.find("tools")->as_array()[0].set("name", JsonValue::make_string(alias));
+        value.find("tool_choice")->set("name", JsonValue::make_string(alias));
+        auto& history = value.find("messages")->as_array();
+        history.at(history.size() - 2).find("content")->as_array()[0].set("name", JsonValue::make_string(alias));
+        return value;
+    };
     send_gpt_request(fold_fixture, "gpt-folded", "claude", "gpt-route", "gpt-6.3-astra",
                      fold_auth_id, fold_raw, out);
     CHECK(gpt_compat_callback_body(out, fallback));
-    CHECK_EQ(fallback, json_stringify(expected_fold_json));
+    CHECK_EQ(fallback, json_stringify(folded_alias("_ToolSearch")));
 
     JsonValue conflict_95 = make_gpt_compat_body("ToolSearch");
     conflict_95.set("messages", fold_input.find("messages") ? *fold_input.find("messages") : JsonValue::make_array());
@@ -6434,12 +6418,14 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
     send_gpt_request(fold_fixture, "gpt-fold-double-conflict", "claude", "gpt-route", "gpt-6.3-astra",
                      fold_auth_id, conflict_raw_95, out);
     CHECK(gpt_compat_callback_body(out, fallback));
-    CHECK_EQ(fallback, conflict_raw_95);
-    CHECK_EQ(fold_fixture.host_logs.size(), conflict_logs_before + 1);
-    if (fold_fixture.host_logs.size() > conflict_logs_before) {
-        CHECK(fold_fixture.host_logs.back().find(conflict_raw_95) == std::string::npos);
-        CHECK(fold_fixture.host_logs.back().find(base64_encode(conflict_raw_95)) == std::string::npos);
-    }
+    auto folded_conflict = conflict_95;
+    folded_conflict.set("system", *expected.find("system"));
+    folded_conflict.set("messages", *folded_alias("_ToolSearch").find("messages"));
+    folded_conflict.find("tool_choice")->set("name", JsonValue::make_string("_ToolSearch"));
+    for (auto& tool : folded_conflict.find("tools")->as_array())
+        tool.set("name", JsonValue::make_string("_" + tool.find("name")->as_string()));
+    CHECK_EQ(fallback, json_stringify(folded_conflict));
+    CHECK_EQ(fold_fixture.host_logs.size(), conflict_logs_before);
 
     // 兼容改写不应使未选中折叠的请求漏记原有“疑似轮数限制”。
     {
@@ -6534,7 +6520,8 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
             if (!should_rewrite) check_gpt_request_passthrough(out, request_body);
             else {
                 CHECK(gpt_compat_callback_body(out, actual));
-                CHECK(actual.find(R"("name":"tool_search")") != std::string::npos);
+                const auto alias = name == u8"星驰API-Manual-Control" ? R"("name":"_ToolSearch")" : R"("name":"tool_search")";
+                CHECK(actual.find(alias) != std::string::npos);
                 CHECK(actual.find("You are Codex, OpenAI's official CLI for coding.") != std::string::npos);
             }
         };
@@ -6588,6 +6575,12 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
         check_gpt_request_passthrough(out, raw);
         send_gpt_request(f, "manual-mismatch", "claude", "route-a", "gpt-other-model", old_auth, raw, out);
         check_gpt_request_passthrough(out, raw);
+        const auto manual_expected = expect_search(make_gpt_compat_body(), "tool_search");
+        const std::string manual_response = R"({"type":"message","content":[{"type":"tool_use","id":"t","name":"tool_search","input":{}}]})";
+        const std::string manual_sse = R"SSE(event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"tool_search","input":{}}}
+
+)SSE";
         auto check_manual_roundtrip = [&] {
             for (bool stream : {false, true}) {
                 const std::string id = "manual-roundtrip-" + std::to_string(++request_seq);
@@ -6596,15 +6589,15 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
                 CHECK_EQ(f.core->handle_call("request.intercept_after",
                     make_gpt_intercept_event(id, "claude", "route-a", "gpt-6.3-astra", old_auth, raw, stream), out), 0);
                 std::string actual;
-                CHECK(gpt_compat_callback_body(out, actual)); CHECK_EQ(actual, json_stringify(expected));
-                const std::string response_body = stream ? sse_response : response;
+                CHECK(gpt_compat_callback_body(out, actual)); CHECK_EQ(actual, json_stringify(manual_expected));
+                const std::string response_body = stream ? manual_sse : manual_response;
                 CHECK_EQ(f.core->handle_call(stream ? "response.intercept_stream_chunk" : "response.intercept_after",
                     make_gpt_response_event(id, response_body, stream), out), 0);
                 CHECK(gpt_compat_callback_body(out, actual));
                 CHECK(actual.find(R"("name":"ToolSearch")") != std::string::npos);
                 CHECK(actual.find("tool_search") == std::string::npos);
             }
-            check_gpt_response_passthrough(*f.core, "manual-unrelated-id", response);
+            check_gpt_response_passthrough(*f.core, "manual-unrelated-id", manual_response);
         };
         check_manual_roundtrip();
         f.core->shutdown(); f.core.reset(); ++f.boot->created_at; f.start();
@@ -6730,6 +6723,18 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
         models.as_array().push_back(JsonValue::make_string("gpt-6.3-astra")); rule.set("models", models);
         add_rule.set("rule", rule);
         CHECK_EQ(management_call(*f.core, "POST", "/rules", &add_rule).status, 200);
+        // 手动站仍按主备规则处理，双占时连同已经完成的折叠一起回退。
+        const auto conflict_logs = f.host_logs.size();
+        send_gpt_request(f, "manual-fold-conflict", "claude", "route-a", "gpt-6.3-astra", old_auth, conflict_raw_95, out);
+        CHECK(gpt_compat_callback_body(out, fallback));
+        CHECK_EQ(fallback, conflict_raw_95);
+        CHECK_EQ(f.host_logs.size(), conflict_logs + 1);
+        if (f.host_logs.size() > conflict_logs) {
+            CHECK(f.host_logs.back().find("warn") != std::string::npos);
+            CHECK(f.host_logs.back().find(conflict_raw_95) == std::string::npos);
+            CHECK(f.host_logs.back().find(base64_encode(conflict_raw_95)) == std::string::npos);
+        }
+        check_gpt_response_body(*f.core, "manual-fold-conflict", manual_response, false);
         for (bool keep_manual_site : {true, false}) {
             const std::string id = "manual-fold-save-" + std::to_string(++request_seq);
             CHECK_EQ(f.core->handle_call("request.intercept_before",
@@ -6738,7 +6743,7 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use"
             CHECK_EQ(f.core->handle_call("request.intercept_after",
                 make_gpt_intercept_event(id, "claude", "route-a", "gpt-6.3-astra", old_auth, fold_raw), out), 0);
             std::string actual; CHECK(gpt_compat_callback_body(out, actual));
-            CHECK_EQ(actual, keep_manual_site ? json_stringify(expected_fold_json) : expected_fold.body);
+            CHECK_EQ(actual, keep_manual_site ? json_stringify(folded_alias("tool_search")) : expected_fold.body);
         }
         send_for("KeyRuo", false);
         CHECK_EQ(save_sites({a_key}).status, 200);
@@ -6801,8 +6806,10 @@ const char* mapping_providers = u8R"(api-keys:
 
 using MappingNames = std::vector<std::string>;
 const MappingNames original_names{"Read", "Skill", "ToolSearch"};
-const MappingNames mapped_names{"_Read", "_Skill", "tool_search"};
-const MappingNames occupied_names{"__Read", "__Skill", "cpa_tool_search"};
+const MappingNames mapped_names{"_Read", "_Skill", "_ToolSearch"};
+const MappingNames occupied_names{"__Read", "__Skill", "__ToolSearch"};
+const MappingNames mapped_tools{"_Read", "_Skill", "_ToolSearch", "_Edit"};
+const MappingNames occupied_tools{"__Read", "__Skill", "__ToolSearch", "_Edit", "___Read", "___Skill", "___ToolSearch"};
 
 void add_mapping_tools(xctf::JsonValue& root, const MappingNames& names) {
     using namespace xctf;
@@ -6836,14 +6843,14 @@ xctf::JsonValue mapping_body(int turns = 1) {
 }
 
 // 只按夹具固定下标填写预期，不从实际输出推导别名。
-void expect_mapping_names(xctf::JsonValue& expected, const MappingNames& names) {
+void expect_mapping_names(xctf::JsonValue& expected, const MappingNames& tools, const MappingNames& history) {
     using namespace xctf;
     auto& msgs = expected.find("messages")->as_array();
     auto& calls = msgs.at(msgs.size() - 2).find("content")->as_array();
-    for (size_t i = 0; i < names.size(); ++i) {
-        expected.find("tools")->as_array().at(i).set("name", JsonValue::make_string(names[i]));
-        calls.at(i).set("name", JsonValue::make_string(names[i]));
-    }
+    for (size_t i = 0; i < tools.size(); ++i)
+        expected.find("tools")->as_array().at(i).set("name", JsonValue::make_string(tools[i]));
+    for (size_t i = 0; i < history.size(); ++i)
+        calls.at(i).set("name", JsonValue::make_string(history[i]));
 }
 
 std::string mapping_rpc(ZeroConfigFixture& f, const char* method, const std::string& req) {
@@ -6920,7 +6927,7 @@ void test_gpt_tool_mapping_request() {
         choice.set("name", JsonValue::make_string(original_names[i]));
         body.set("tool_choice", choice);
         auto expected = body;
-        expect_mapping_names(expected, mapped_names);
+        expect_mapping_names(expected, mapped_tools, mapped_names);
         expected.find("tool_choice")->set("name", JsonValue::make_string(mapped_names[i]));
         check_body(body, expected);
     }
@@ -6928,20 +6935,21 @@ void test_gpt_tool_mapping_request() {
     body.set("tool_choice", JsonValue::make_string("Read"));
     add_mapping_tools(body, {"_Read", "__Read", "_Skill", "tool_search"});
     auto expected = body;
-    expect_mapping_names(expected, {"___Read", "__Skill", "cpa_tool_search"});
+    expect_mapping_names(expected, {"___Read", "__Skill", "_ToolSearch", "_Edit", "____Read", "_____Read", "___Skill", "_tool_search"},
+                         {"___Read", "__Skill", "_ToolSearch"});
     check_body(body, expected);
     body = mapping_body();
     body.set("tool_choice", JsonValue::make_object());
     body.find("tool_choice")->set("name", JsonValue::make_string("_Read"));
     expected = body;
-    expect_mapping_names(expected, {"__Read", "_Skill", "tool_search"});
+    expect_mapping_names(expected, {"__Read", "_Skill", "_ToolSearch", "_Edit"}, {"__Read", "_Skill", "_ToolSearch"});
     check_body(body, expected);
     for (size_t i = 0; i < 2; ++i) {
         body = mapping_body();
         body.set("tools", JsonValue::make_array());
         add_mapping_tools(body, {original_names[i], "tool_search", "cpa_tool_search"});
         expected = body;
-        expected.find("tools")->as_array()[0].set("name", JsonValue::make_string(mapped_names[i]));
+        expect_mapping_names(expected, {mapped_names[i], "_tool_search", "_cpa_tool_search"}, {});
         expected.find("messages")->as_array()[1].find("content")->as_array()[i].set("name", JsonValue::make_string(mapped_names[i]));
         check_body(body, expected);
         const std::string other = i == 0 ? "_Skill" : "_Read";
@@ -6950,6 +6958,10 @@ void test_gpt_tool_mapping_request() {
     }
     body.set("tools", JsonValue::make_array());
     add_mapping_tools(body, {"read", "SKILL", "Toolsearch", "Edit"});
+    expected = body;
+    expect_mapping_names(expected, {"_read", "_SKILL", "_Toolsearch", "_Edit"}, {});
+    check_body(body, expected);
+    body.set("tools", JsonValue::make_array());
     const auto raw = json_stringify(body);
     check_gpt_request_passthrough(mapping_request(f, "none", raw), raw);
 }
@@ -6967,6 +6979,74 @@ std::string mapping_reply(const MappingNames& names) {
     }
     return json_stringify(root);
 }
+
+std::string mapping_start(const std::string& name) {
+    return "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"" + name +
+        R"(","id":"toolu_Skill","input":{"path":"data:abc","name":"_Skill"}}})";
+}
+
+std::string mapping_frames(const MappingNames& names, const std::string& message) {
+    std::string s;
+    for (const auto& name : names) s += "event: content_block_start\r\ndata: " + mapping_start(name) + "\r\n\r\n";
+    return s + "data:" + message + "\n\ndata: {\"type\":\"input_json_delta\",\"name\":\"_Read\"}\n\ndata: [DONE]\n\n";
+}
+
+void test_gpt_tool_mapping_all_names() {
+    using namespace xctf;
+    ZeroConfigFixture f(mapping_providers);
+    const MappingNames names{"Read", "Skill", "ToolSearch", "Bash", "Edit", "Write", "Glob", "Grep", "Agent",
+        "AskUserQuestion", "WebFetch", "WebSearch", "DeferredToolPlaceholder", "mcp__local__lookup",
+        "PowerShell", "NotebookEdit", "TaskCreate", "TaskList", "TaskUpdate"};
+    MappingNames aliases;
+    for (const auto& name : names) aliases.push_back("_" + name);
+    JsonValue body;
+    if (!json_parse(make_claude_tool_req(1, true, 19), body)) { CHECK(false); return; }
+    body.set("tools", JsonValue::make_array());
+    add_mapping_tools(body, names);
+    expect_mapping_names(body, {}, names);
+    auto choice = JsonValue::make_object();
+    choice.set("type", JsonValue::make_string("tool"));
+    choice.set("name", JsonValue::make_string("Bash"));
+    body.set("tool_choice", choice);
+    auto expected = body;
+    expect_mapping_names(expected, aliases, aliases);
+    expected.find("tool_choice")->set("name", JsonValue::make_string("_Bash"));
+    for (bool stream : {false, true}) {
+        const std::string id = stream ? "all-stream" : "all-body";
+        const auto decoded = mapping_decoded(mapping_request(f, id, json_stringify(body), stream));
+        CHECK_EQ(decoded, json_stringify(expected));
+        JsonValue parsed;
+        if (!json_parse(decoded, parsed)) { CHECK(false); return; }
+        const auto* tools = parsed.find("tools");
+        if (!tools || !tools->is_array() || tools->as_array().size() != names.size()) { CHECK(false); return; }
+        for (size_t i = 0; i < names.size(); ++i) {
+            for (const char* key : {"description", "input_schema"}) {
+                const auto* after = tools->as_array()[i].find(key);
+                const auto* before = body.find("tools")->as_array()[i].find(key);
+                CHECK(after && before);
+                if (after && before) CHECK_EQ(json_stringify(*after), json_stringify(*before));
+            }
+        }
+        const auto wire = mapping_reply(aliases), restored = mapping_reply(names);
+        CHECK_EQ(mapping_response(f, id, wire, stream), restored);
+        if (stream) CHECK_EQ(mapping_response(f, id, mapping_frames(aliases, wire), true), mapping_frames(names, restored));
+    }
+    const std::string invalid = R"({"tools":[{"type":"custom"},{"name":""},{"name":12},{"name":null}]})";
+    const auto unchanged = rewrite_gpt_compat_request(invalid, {}, true);
+    CHECK(!unchanged.changed && unchanged.tool_aliases.empty() && unchanged.error.empty());
+    CHECK_EQ(unchanged.body, invalid);
+    JsonValue extra;
+    if (!json_parse(invalid, extra)) { CHECK(false); return; }
+    add_mapping_tools(body, {"NewTool"});
+    add_mapping_tools(expected, {"_NewTool"});
+    for (const auto& tool : extra.find("tools")->as_array()) {
+        body.find("tools")->as_array().push_back(tool);
+        expected.find("tools")->as_array().push_back(tool);
+    }
+    CHECK_EQ(mapping_decoded(mapping_request(f, "extra", json_stringify(body))), json_stringify(expected));
+}
+
+std::string mapping_config(const ZeroConfigFixture& f);
 
 void test_gpt_tool_mapping_routes() {
     using namespace xctf;
@@ -6990,7 +7070,7 @@ void test_gpt_tool_mapping_routes() {
     const auto raw = json_stringify(body);
     auto expected = body;
     expected.set("system", JsonValue::make_string("You are Codex, OpenAI's official CLI for coding."));
-    expect_mapping_names(expected, mapped_names);
+    expect_mapping_names(expected, mapped_tools, mapped_names);
     CHECK_EQ(mapping_decoded(mapping_request(f, "builtin", raw)), json_stringify(expected));
     update(true);
     const auto reply = " \n" + mapping_reply(mapped_names);
@@ -7000,20 +7080,50 @@ void test_gpt_tool_mapping_routes() {
         CHECK_EQ(mapping_response(f, id, reply, true), reply);
         CHECK_EQ(mapping_logs(f), logs);
     };
-    for (size_t site : {0, 1}) {
-        const auto id = "site-" + std::to_string(site);
-        if (site) expect_mapping_names(expected, {"Read", "Skill", "tool_search"});
-        CHECK_EQ(mapping_decoded(mapping_request(f, id, raw, true, site)), json_stringify(expected));
-        const auto logs = mapping_logs(f);
-        CHECK_EQ(mapping_response(f, id, reply, true), mapping_reply(site ? MappingNames{"_Read", "_Skill", "ToolSearch"} : original_names));
-        CHECK_EQ(mapping_logs(f), logs);
+    CHECK_EQ(mapping_decoded(mapping_request(f, "overlap", raw, true)), json_stringify(expected));
+    const auto overlap_logs = mapping_logs(f);
+    CHECK_EQ(mapping_response(f, "overlap", reply, true), mapping_reply(original_names));
+    CHECK_EQ(mapping_logs(f), overlap_logs);
+    const auto manual_wire = mapping_reply({"_Read", "_Skill", "_ToolSearch", "tool_search", "cpa_tool_search"});
+    for (bool backup : {false, true}) {
+        auto manual = body;
+        if (backup) add_mapping_tools(manual, {"tool_search"});
+        const std::string alias = backup ? "cpa_tool_search" : "tool_search";
+        auto target = manual;
+        target.set("system", *expected.find("system"));
+        expect_mapping_names(target, {"Read", "Skill", alias, "Edit"}, {"Read", "Skill", alias});
+        const auto restored = mapping_reply({"_Read", "_Skill", "_ToolSearch", backup ? "tool_search" : "ToolSearch",
+                                             backup ? "ToolSearch" : "cpa_tool_search"});
+        for (bool stream : {false, true}) {
+            const auto id = alias + (stream ? "-stream" : "-body");
+            CHECK_EQ(mapping_decoded(mapping_request(f, id, json_stringify(manual), stream, 1)), json_stringify(target));
+            const auto logs = mapping_logs(f);
+            CHECK_EQ(mapping_response(f, id, " \n" + manual_wire, stream), restored);
+            CHECK_EQ(mapping_logs(f), logs);
+        }
+        if (backup) continue;
+        manual.find("messages")->as_array()[1].find("content")->as_array()[0].set("name", JsonValue::make_string("tool_search"));
+        target.find("messages")->as_array()[1].find("content")->as_array()[0].set("name", JsonValue::make_string("tool_search"));
+        CHECK_EQ(mapping_decoded(mapping_request(f, "history-only", json_stringify(manual), false, 1)), json_stringify(target));
     }
-    auto backup = body;
-    add_mapping_tools(backup, {"tool_search"});
-    add_mapping_tools(expected, {"tool_search"});
-    expect_mapping_names(expected, {"Read", "Skill", "cpa_tool_search"});
-    CHECK_EQ(mapping_decoded(mapping_request(f, "manual-backup", json_stringify(backup), true, 1)), json_stringify(expected));
-    CHECK_EQ(mapping_response(f, "manual-backup", mapping_reply(occupied_names), true), mapping_reply({"__Read", "__Skill", "ToolSearch"}));
+    auto both = body;
+    add_mapping_tools(both, {"tool_search", "cpa_tool_search"});
+    const auto both_raw = json_stringify(both);
+    for (bool retry : {false, true}) {
+        const auto logs = mapping_logs(f);
+        const auto out = retry ? mapping_rpc(f, "request.intercept_after", make_gpt_intercept_event(
+            "tool_search-body", "claude", "route-m", "gpt-6.1-sol", f.catalog.providers.at(1).credentials.at(0).auth_id, both_raw)) :
+            mapping_request(f, "manual-double", both_raw, false, 1);
+        CHECK_EQ(mapping_decoded(out), both_raw);
+        check_mapping_warning(f, logs, both_raw);
+        CHECK_EQ(mapping_response(f, retry ? "tool_search-body" : "manual-double", manual_wire, false), manual_wire);
+    }
+    both.find("tools")->as_array()[2].set("name", JsonValue::make_string("Bash"));
+    const auto no_search = json_stringify(both);
+    both.set("system", *expected.find("system"));
+    const auto no_search_logs = mapping_logs(f);
+    CHECK_EQ(mapping_decoded(mapping_request(f, "manual-no-search", no_search, false, 1)), json_stringify(both));
+    CHECK_EQ(mapping_logs(f), no_search_logs);
     passthrough("other", 2, "claude", "gpt-6.1-sol");
     passthrough("source", 0, "openai", "gpt-6.1-sol");
     passthrough("model", 0, "claude", "other-model", "other-model");
@@ -7026,24 +7136,68 @@ void test_gpt_tool_mapping_routes() {
     const auto fold = fold_request_body("claude", long_raw, PluginConfig{});
     CHECK(fold.status == FoldStatus::Folded);
     if (fold.status != FoldStatus::Folded || !json_parse(fold.body, expected)) { CHECK(false); return; }
-    expect_mapping_names(expected, mapped_names);
+    expect_mapping_names(expected, mapped_tools, mapped_names);
     expected.set("system", JsonValue::make_string("You are Codex, OpenAI's official CLI for coding."));
     CHECK_EQ(mapping_decoded(mapping_request(f, "long", long_raw)), json_stringify(expected));
     add_mapping_tools(long_body, {"tool_search", "cpa_tool_search"});
     const auto conflict = json_stringify(long_body);
     const auto logs = mapping_logs(f);
-    CHECK_EQ(mapping_decoded(mapping_request(f, "both", conflict)), conflict);
-    check_mapping_warning(f, logs, conflict);
-    check_gpt_response_body(*f.core, "both", reply, false);
+    add_mapping_tools(expected, {"_tool_search", "_cpa_tool_search"});
+    CHECK_EQ(mapping_decoded(mapping_request(f, "both", conflict)), json_stringify(expected));
+    CHECK_EQ(mapping_logs(f), logs);
+    CHECK_EQ(mapping_response(f, "both", mapping_reply({"_ToolSearch", "_tool_search", "_cpa_tool_search"}), false),
+             mapping_reply({"ToolSearch", "tool_search", "cpa_tool_search"}));
     update(false);
     CHECK_EQ(mapping_decoded(mapping_request(f, "off-fold", long_raw)), fold.body);
     passthrough("off", 0, "claude", "gpt-6.1-sol");
     passthrough("off-manual", 1, "claude", "gpt-6.1-sol");
+    update(true);
+    const auto executed = mapping_decoded(mapping_request(f, "manual-reload", raw, false, 1));
+    CHECK_EQ(mapping_response(f, "manual-reload", manual_wire, false),
+             mapping_reply({"_Read", "_Skill", "_ToolSearch", "ToolSearch", "cpa_tool_search"}));
+    mapping_rpc(f, "plugin.reconfigure", mapping_config(f));
+    JsonValue evidence;
+    CHECK(json_parse(make_gpt_response_event("manual-reload", manual_wire, false), evidence));
+    evidence.set("RequestBody", JsonValue::make_string(base64_encode(executed)));
+    CHECK_EQ(mapping_decoded(mapping_rpc(f, "response.intercept_after", json_stringify(evidence))), manual_wire);
 }
 
 void test_gpt_tool_mapping_roundtrip() {
     using namespace xctf;
     ZeroConfigFixture f(mapping_providers);
+    for (int mode : {0, 1, 2}) {
+        // 同名声明不消耗新别名；已撤下的引用只占位，不能用于回程还原。
+        const bool history = mode == 2;
+        const MappingNames tools = history ? MappingNames{"Foo"} :
+            mode == 0 ? MappingNames{"Foo", "Foo", "_Foo"} : MappingNames{"_Foo", "Foo"};
+        const MappingNames targets = mode == 0 ? MappingNames{"__Foo", "__Foo", "___Foo"} :
+            history ? MappingNames{"___Foo"} : MappingNames{"__Foo", "___Foo"};
+        auto input = mapping_body();
+        input.set("tools", JsonValue::make_array());
+        add_mapping_tools(input, tools);
+        expect_mapping_names(input, {}, {"Foo", history ? "__Foo" : "_Foo", "Foo"});
+        auto choice = JsonValue::make_object();
+        choice.set("name", JsonValue::make_string(history ? "_Foo" : "Foo"));
+        input.set("tool_choice", choice);
+        auto expected = input;
+        const std::string foo = mode == 0 ? "__Foo" : "___Foo";
+        const std::string other = mode == 0 ? "___Foo" : "__Foo";
+        expect_mapping_names(expected, targets, {foo, other, foo});
+        if (!history) expected.find("tool_choice")->set("name", JsonValue::make_string(foo));
+        GptToolAliases aliases{{foo, "Foo"}};
+        if (!history) aliases.emplace(other, "_Foo");
+        const auto raw = json_stringify(input);
+        const auto result = rewrite_gpt_compat_request(raw, {}, true);
+        CHECK(result.changed && result.error.empty() && result.tool_aliases == aliases);
+        const MappingNames wire{foo, other, "_Foo", "Foo"}, restored{"Foo", history ? "__Foo" : "_Foo", "_Foo", "Foo"};
+        for (bool stream : {false, true}) {
+            const auto id = "foo-" + std::to_string(mode) + (stream ? "-stream" : "-body");
+            CHECK_EQ(mapping_decoded(mapping_request(f, id, raw, stream)), json_stringify(expected));
+            CHECK_EQ(mapping_response(f, id, mapping_reply(wire), stream), mapping_reply(restored));
+            if (stream) CHECK_EQ(mapping_response(f, id, mapping_frames(wire, mapping_reply(wire)), true),
+                                 mapping_frames(restored, mapping_reply(restored)));
+        }
+    }
     for (int mode : {0, 1, 2}) {
         auto body = mapping_body(mode == 2 ? 2 : 1);
         auto names = mapped_names;
@@ -7053,43 +7207,37 @@ void test_gpt_tool_mapping_roundtrip() {
         } else if (mode == 2) {
             auto& old = body.find("messages")->as_array()[1].find("content")->as_array();
             for (size_t i = 0; i < 3; ++i) old[i].set("name", JsonValue::make_string(mapped_names[i]));
-            names = {"__Read", "__Skill", "tool_search"};
+            names = occupied_names;
         }
+        add_mapping_tools(body, {"Bash"});
         auto expected = body;
-        expect_mapping_names(expected, names);
+        auto targets = mode == 1 ? occupied_tools : MappingNames{names[0], names[1], names[2], "_Edit"};
+        targets.push_back("_Bash");
+        expect_mapping_names(expected, targets, names);
         auto reply = [&](const MappingNames& trio) {
             auto all = trio;
             all.insert(all.end(), {"Grep", "Read", "Skill", "ToolSearch", mode ? "_Read" : "__Read", mode ? "_Skill" : "__Skill"});
             JsonValue decoded;
             CHECK(json_parse(mapping_reply(all), decoded));
             for (const char* type : {"server_tool_use", "mcp_tool_use"}) {
-                for (size_t i = 0; i < 3; ++i) {
+                for (const auto& name : MappingNames{names[0], names[1], trio[2], "_Bash", "___ToolSearch"}) {
                     JsonValue block = JsonValue::make_object();
                     block.set("type", JsonValue::make_string(type));
-                    block.set("name", JsonValue::make_string(i == 2 ? trio[i] : names[i]));
+                    block.set("name", JsonValue::make_string(name));
                     decoded.find("content")->as_array().push_back(std::move(block));
                 }
             }
             return json_stringify(decoded);
         };
         const auto wire = reply(names), restored = reply(original_names);
-        auto start = [](const std::string& name) {
-            return "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"" + name +
-                R"(","id":"toolu_Skill","input":{"path":"data:abc","name":"_Skill"}}})";
-        };
-        auto frames = [&](const MappingNames& trio, const std::string& message) {
-            std::string s;
-            for (const auto& name : trio) s += "event: content_block_start\r\ndata: " + start(name) + "\r\n\r\n";
-            return s + "data:" + message + "\n\ndata: {\"type\":\"input_json_delta\",\"name\":\"_Read\"}\n\ndata: [DONE]\n\n";
-        };
         for (bool stream : {false, true}) {
             const auto id = "round-" + std::to_string(mode) + (stream ? "-stream" : "-body");
             CHECK_EQ(mapping_decoded(mapping_request(f, id, json_stringify(body), stream)), json_stringify(expected));
             const auto logs = mapping_logs(f);
             CHECK_EQ(mapping_response(f, id, " \n" + wire, stream), restored);
             if (stream) {
-                CHECK_EQ(mapping_response(f, id, "\t" + start(names[0]), true), start("Read"));
-                CHECK_EQ(mapping_response(f, id, frames(names, wire), true), frames(original_names, restored));
+                CHECK_EQ(mapping_response(f, id, "\t" + mapping_start(names[0]), true), mapping_start("Read"));
+                CHECK_EQ(mapping_response(f, id, mapping_frames(names, wire), true), mapping_frames(original_names, restored));
             }
             CHECK_EQ(mapping_logs(f), logs);
         }
@@ -7124,6 +7272,74 @@ std::string mapping_config(const ZeroConfigFixture& f) {
     return "{\"schema_version\":7,\"config_yaml\":\"" + xctf::base64_encode(f.plugin) + "\"}";
 }
 
+void test_gpt_tool_mapping_reconfigure_singletons() {
+    using namespace xctf;
+    for (const std::string name : {"Bash", "ToolSearch"}) {
+        for (int mode : {0, 1, 2}) {
+            ZeroConfigFixture f(mapping_providers);
+            const bool stream = mode != 0;
+            const auto id = name + std::to_string(mode);
+            const auto alias = "_" + name;
+            const auto wire = stream ? "data: " + mapping_start(alias) + "\n\n" : mapping_reply({alias});
+            const auto restored = stream ? "data: " + mapping_start(name) + "\n\n" : mapping_reply({name});
+            auto body = mapping_body();
+            body.set("tools", JsonValue::make_array());
+            add_mapping_tools(body, {name});
+            const auto raw = json_stringify(body);
+            auto execute = [&](bool retry) {
+                if (retry) body.find("messages")->as_array()[0].set("content", JsonValue::make_string("Retry task"));
+                const auto out = retry ? mapping_rpc(f, "request.intercept_after", make_gpt_intercept_event(
+                    id, "claude", "route-x", "gpt-6.1-sol", f.auth(), json_stringify(body), stream)) : mapping_request(f, id, raw, stream);
+                auto expected = body;
+                expect_mapping_names(expected, {alias}, {"Read", "Skill", name == "ToolSearch" ? alias : "ToolSearch"});
+                CHECK_EQ(mapping_decoded(out), json_stringify(expected));
+                JsonValue env;
+                if (!json_parse(out, env)) { CHECK(false); return std::string(); }
+                const auto* result = env.find("result");
+                const auto* sent = result && result->is_object() ? result->find("Body") : nullptr;
+                if (!sent || !sent->is_string()) { CHECK(false); return std::string(); }
+                return sent->as_string();
+            };
+            auto reload = [&] { mapping_rpc(f, "plugin.reconfigure", mapping_config(f)); };
+            auto response = [&](const std::string& proof) {
+                JsonValue event;
+                CHECK(json_parse(make_gpt_response_event(id, wire, stream, -1), event));
+                if (!proof.empty()) event.set("RequestBody", JsonValue::make_string(proof));
+                if (!stream) return mapping_decoded(mapping_rpc(f, "response.intercept_after", json_stringify(event)));
+                event.set("Body", JsonValue::make_null());
+                mapping_rpc(f, "response.intercept_stream_chunk", json_stringify(event));
+                return mapping_response(f, id, wire, true);
+            };
+            const auto first = execute(false);
+            if (first.empty()) continue;
+            const auto wrong = base64_encode(raw);
+            CHECK(first != wrong);
+            if (mode == 2) {
+                CHECK_EQ(response(first), restored);
+                reload();
+                CHECK_EQ(mapping_response(f, id, wire, true), restored);
+            } else {
+                reload();
+                if (stream) CHECK_EQ(mapping_response(f, id, wire, true), wire);
+                CHECK_EQ(response(""), wire);
+                CHECK_EQ(response(wrong), wire);
+                CHECK_EQ(response(first), restored);
+            }
+            CHECK_EQ(response(wrong), wire);
+            CHECK_EQ(response(first), restored);
+            // 同 ID 仅变正文，不重发 before。再次重配后须按新执行请求验明归属。
+            const auto second = execute(true);
+            CHECK(!second.empty() && first != second);
+            reload();
+            if (stream) CHECK_EQ(mapping_response(f, id, wire, true), wire);
+            CHECK_EQ(response(first), wire);
+            CHECK_EQ(response(second), restored);
+            mapping_rpc(f, "request.complete", "{\"RequestID\":\"" + id + "\",\"Outcome\":\"succeeded\"}");
+            CHECK_EQ(response(second), wire);
+        }
+    }
+}
+
 void test_gpt_tool_mapping_isolation() {
     using namespace xctf;
     ScopedTestWatchdog watchdog(15000);
@@ -7131,12 +7347,12 @@ void test_gpt_tool_mapping_isolation() {
     auto body = mapping_body(), other = body;
     add_mapping_tools(other, mapped_names);
     const auto raw = json_stringify(body), occupied = json_stringify(other);
-    expect_mapping_names(body, mapped_names);
-    expect_mapping_names(other, occupied_names);
+    expect_mapping_names(body, mapped_tools, mapped_names);
+    expect_mapping_names(other, occupied_tools, occupied_names);
     const auto first = json_stringify(body), second = json_stringify(other);
-    const auto wire = mapping_reply({"_Read", "_Skill", "tool_search", "__Read", "__Skill", "cpa_tool_search"});
-    const auto reply_a = mapping_reply({"Read", "Skill", "ToolSearch", "__Read", "__Skill", "cpa_tool_search"});
-    const auto reply_b = mapping_reply({"_Read", "_Skill", "tool_search", "Read", "Skill", "ToolSearch"});
+    const auto wire = mapping_reply({"_Read", "_Skill", "_ToolSearch", "__Read", "__Skill", "__ToolSearch", "___Read", "___Skill", "___ToolSearch"});
+    const auto reply_a = mapping_reply({"Read", "Skill", "ToolSearch", "__Read", "__Skill", "__ToolSearch", "___Read", "___Skill", "___ToolSearch"});
+    const auto reply_b = mapping_reply({"_Read", "_Skill", "_ToolSearch", "Read", "Skill", "ToolSearch", "_Read", "_Skill", "_ToolSearch"});
     auto event = [&](const char* id, const std::string& input, const char* model = "gpt-6.1-sol") {
         return make_gpt_intercept_event(id, "claude", "route-x", model, f.auth(), input, true);
     };
@@ -7171,7 +7387,14 @@ void test_gpt_tool_mapping_isolation() {
     CHECK_EQ(mapping_decoded(retry(raw)), first);
     auto conflict = mapping_body();
     add_mapping_tools(conflict, {"tool_search", "cpa_tool_search"});
+    auto conflict_expected = body;
+    add_mapping_tools(conflict_expected, {"_tool_search", "_cpa_tool_search"});
+    CHECK_EQ(mapping_decoded(retry(json_stringify(conflict))), json_stringify(conflict_expected));
+    CHECK_EQ(mapping_response(f, "A", wire, false), reply_a);
+    conflict.set("tool_choice", JsonValue::make_int(42));
+    const auto logs = mapping_logs(f);
     CHECK_EQ(mapping_decoded(retry(json_stringify(conflict))), json_stringify(conflict));
+    check_mapping_warning(f, logs, json_stringify(conflict));
     CHECK_EQ(mapping_response(f, "A", wire, false), wire);
 
     for (int mode : {0, 1, 2}) {
@@ -7224,12 +7447,13 @@ void test_gpt_tool_mapping_isolation() {
         complete("canceled");
         CHECK_EQ(mapping_response(f, "A", wire, true), wire);
     }
-    // 仅有旧 ToolSearch 映射时，即使宿主带回执行请求也仍按原重配契约清除。
+    // 仅声明 ToolSearch 时，正证也仅授权还原该请求实际分配的别名。
     const auto old = json_stringify(make_gpt_compat_body());
     const auto search_only = mapping_decoded(mapping_request(f, "A", old));
-    CHECK(search_only.find("tool_search") != std::string::npos);
+    CHECK(search_only.find("_ToolSearch") != std::string::npos);
     reload();
-    CHECK_EQ(mapping_decoded(evidence(search_only, false)), wire);
+    CHECK_EQ(mapping_decoded(evidence(search_only, false)), mapping_reply({"_Read", "_Skill", "ToolSearch",
+        "__Read", "__Skill", "__ToolSearch", "___Read", "___Skill", "___ToolSearch"}));
     for (const std::string method : {"plugin.reconfigure", "plugin.quiesce", "plugin.shutdown"}) {
         ZeroConfigFixture local(mapping_providers);
         CHECK_EQ(mapping_decoded(mapping_request(local, "clear", raw)), first);
@@ -7260,7 +7484,7 @@ void test_gpt_tool_mapping_failures() {
         CHECK_EQ(mapping_response(f, "error", wire, false), wire);
     }
     auto expected = mapping_body();
-    expect_mapping_names(expected, mapped_names);
+    expect_mapping_names(expected, mapped_tools, mapped_names);
     CHECK_EQ(mapping_decoded(request(raw)), json_stringify(expected));
     const auto mixed = "data: " + wire + u8"\n\ndata: {私有标记\n\n";
     for (const auto& invalid : MappingNames{R"({"content":123})", "data: {\"content\":[", "]}", mixed}) {
@@ -7304,8 +7528,8 @@ void test_gpt_compat_nonstream_response_failure_passthrough() {
     send_gpt_request(fixture, "gpt-nonstream-failure", "claude", "gpt-route", "gpt-6.3-astra",
                      fixture.auth(), request_body, out);
     const std::vector<std::string> bad_responses = {
-        R"({"type":"message","content":[{"type":"tool_use","name":"tool_search","debug":"__response_body_secret__"})",
-        R"({"type":"message","content":{"type":"tool_use","name":"tool_search","debug":"__response_body_secret__"}})"
+        R"({"type":"message","content":[{"type":"tool_use","name":"_ToolSearch","debug":"__response_body_secret__"})",
+        R"({"type":"message","content":{"type":"tool_use","name":"_ToolSearch","debug":"__response_body_secret__"}})"
     };
     const std::string marker = "__response_body_secret__";
     for (size_t i = 0; i < bad_responses.size(); ++i) {
@@ -7456,7 +7680,7 @@ void test_gpt_compat_settings_persistence_and_failure() {
     send_gpt_request(fixture, "settings-enabled", "claude", "gpt-route", "gpt-6.3-astra", auth_id, body, out);
     std::string decoded;
     CHECK(gpt_compat_callback_body(out, decoded));
-    CHECK(decoded.find("tool_search") != std::string::npos);
+    CHECK(decoded.find("_ToolSearch") != std::string::npos);
 
     JsonValue replacement = JsonValue::make_object();
     replacement.set("original", JsonValue::make_string(
@@ -8074,7 +8298,7 @@ void test_gpt_tool_mapping_reconfigure_windows() {
     const auto wire = mapping_reply(mapped_names);
     const auto simple = json_stringify(mapping_body());
     auto expected = mapping_body();
-    expect_mapping_names(expected, mapped_names);
+    expect_mapping_names(expected, mapped_tools, mapped_names);
     for (int mode : {0, 1, 2, 3}) {
         // 0/3：提交时重配尚未应用；1：重配已应用；2：在重配间隙取得请求快照。
         const bool fold = mode == 3;
@@ -8922,7 +9146,7 @@ void test_panel_html_zero_config_and_auth_contract() {
              u8"已配置折叠的供应商", u8"修改模型", u8"删除", u8"自动收录",
              u8"修改生效模型", u8"折叠触发设置", u8"触发轮数", u8"保留轮数",
              u8"保存参数", u8"触发自动收录", u8"触发记录（最近 50 条）", u8"清空记录",
-             u8"插件版本 v0.8.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
+             u8"插件版本 v0.9.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
              u8"手动追加站点", u8"添加手动站点", u8"移除手动站点", u8"保存手动站点", u8"失效",
              u8"添加", u8"恢复默认", u8"保存兼容设置", u8"删除该句",
              u8"确认保存至磁盘", u8"刷新采用磁盘最新状态",
@@ -9544,10 +9768,12 @@ int main(int argc, char* argv[]) {
         TEST_CASE(test_rpc_intercept_after_host_routing_and_cache),
         TEST_CASE(test_rpc_cache_invalidation_generation_interleaving),
         TEST_CASE(test_rpc_selected_auth_id_exact_match),
+        TEST_CASE(test_gpt_tool_mapping_all_names),
         TEST_CASE(test_gpt_tool_mapping_request),
         TEST_CASE(test_gpt_tool_mapping_routes),
         TEST_CASE(test_gpt_tool_mapping_roundtrip),
         TEST_CASE(test_gpt_tool_mapping_isolation),
+        TEST_CASE(test_gpt_tool_mapping_reconfigure_singletons),
         TEST_CASE(test_gpt_tool_mapping_failures),
         TEST_CASE(test_gpt_tool_mapping_reconfigure_windows),
         TEST_CASE(test_gpt_compat_request_response_rpc),
