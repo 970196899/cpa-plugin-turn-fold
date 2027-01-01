@@ -599,7 +599,7 @@ std::string PluginCore::build_register_result_json() const {
 
     JsonValue meta = JsonValue::make_object();
     meta.set("Name", JsonValue::make_string(u8"破除百限"));
-    meta.set("Version", JsonValue::make_string("0.9.1"));
+    meta.set("Version", JsonValue::make_string("0.10.0"));
     meta.set("Author", JsonValue::make_string("970196899"));
     meta.set("GitHubRepository", JsonValue::make_string("https://github.com/970196899/cpa-plugin-turn-fold"));
     meta.set("Logo", JsonValue::make_string(""));

@@ -1788,7 +1788,7 @@ void test_rpc_register_and_reconfigure() {
     CHECK(meta && meta->find("Name") && meta->find("Name")->as_string() == u8"破除百限");
     const JsonValue* version = meta ? meta->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.9.1"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.10.0"));
     CHECK(meta && meta->find("Author") && !meta->find("Author")->as_string().empty());
     CHECK(meta && meta->find("GitHubRepository") && !meta->find("GitHubRepository")->as_string().empty());
     CHECK(meta && meta->find("ConfigFields") && meta->find("ConfigFields")->as_array().size() == 4);
@@ -2346,9 +2346,9 @@ std::string get_dll_path_beside_exe() {
     std::string p(exe_path, n);
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) {
-        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.9.1.dll";
+        return p.substr(0, slash + 1) + "xingchi-turn-fold-v0.10.0.dll";
     }
-    return "build\\xingchi-turn-fold-v0.9.1.dll";
+    return "build\\xingchi-turn-fold-v0.10.0.dll";
 }
 
 void test_dll_c_abi_end_to_end() {
@@ -2444,7 +2444,7 @@ void test_dll_c_abi_end_to_end() {
     const auto* metadata = registered ? registered->find("metadata") : nullptr;
     const auto* version = metadata ? metadata->find("Version") : nullptr;
     CHECK(version && version->is_string());
-    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.9.1"));
+    if (version && version->is_string()) CHECK_EQ(version->as_string(), std::string("0.10.0"));
     const auto* name = metadata ? metadata->find("Name") : nullptr;
     CHECK(name && name->is_string() && name->as_string() == u8"破除百限");
     int64_t schema = 0;
@@ -10145,7 +10145,7 @@ void test_panel_html_zero_config_and_auth_contract() {
              u8"已配置折叠的供应商", u8"修改模型", u8"删除", u8"自动收录",
              u8"修改生效模型", u8"折叠触发设置", u8"触发轮数", u8"保留轮数",
              u8"保存参数", u8"触发自动收录", u8"触发记录（最近 50 条）", u8"清空记录",
-             u8"插件版本 v0.9.1", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
+             u8"插件版本 v0.10.0", u8"星驰 gpt 模型兼容改写", u8"身份句替换表", u8"原句", u8"替换成",
              u8"手动追加站点", u8"添加手动站点", u8"移除手动站点", u8"保存手动站点", u8"失效",
              u8"添加", u8"恢复默认", u8"保存兼容设置", u8"删除该句",
              u8"确认保存至磁盘", u8"刷新采用磁盘最新状态",
