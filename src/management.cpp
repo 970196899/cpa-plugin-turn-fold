@@ -181,24 +181,186 @@ bool is_positive_auto_enroll_entry(std::string_view entry_path, std::string_view
     return false;
 }
 
-bool is_turn_limit_error_text(std::string_view err_text) {
-    if (err_text.empty()) return false;
-    // Chinese turn-limit signatures (e.g. "当前会话模型已回复 105 轮，达到上限")
-    if (err_text.find(u8"轮") != std::string_view::npos &&
-        (err_text.find(u8"上限") != std::string_view::npos ||
-         err_text.find(u8"限制") != std::string_view::npos ||
-         err_text.find(u8"已回复") != std::string_view::npos ||
-         err_text.find(u8"超出") != std::string_view::npos)) {
-        return true;
+namespace {
+bool contains_any(std::string_view s, std::initializer_list<std::string_view> words) {
+    for (auto word : words) if (s.find(word) != std::string_view::npos) return true;
+    return false;
+}
+bool ascii_word(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+bool contains_word(std::string_view s, std::string_view word) {
+    size_t pos = 0;
+    while ((pos = s.find(word, pos)) != std::string_view::npos) {
+        if ((pos == 0 || !ascii_word(s[pos - 1])) &&
+            (pos + word.size() == s.size() || !ascii_word(s[pos + word.size()]))) return true;
+        pos += word.size();
     }
-    std::string lower = go_to_lower_utf8(err_text);
-    return lower.find("session_turn_limit_exceeded") != std::string::npos ||
-           lower.find("turn_limit_exceeded") != std::string::npos ||
-           lower.find("turn limit") != std::string::npos ||
-           lower.find("turns limit") != std::string::npos ||
-           lower.find("max turns") != std::string::npos ||
-           lower.find("maximum turns") != std::string::npos ||
-           lower.find("reply limit") != std::string::npos;
+    return false;
+}
+bool explicit_replied_number(std::string_view s) {
+    size_t pos = s.find(u8"已回复");
+    if (pos == std::string_view::npos) return false;
+    pos += std::string_view(u8"已回复").size();
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+    const size_t start = pos;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+    if (pos == start) return false;
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+    return s.substr(pos, std::string_view(u8"轮").size()) == u8"轮";
+}
+// 只将明确修饰 turn(s) 的数字归入轮数，不能把“第 N 轮耗尽别的配额”当作轮数耗尽。
+bool english_turn_limit(std::string_view sentence) {
+    const bool session = contains_word(sentence, "session") || contains_word(sentence, "conversation") ||
+                         contains_word(sentence, "reply");
+    while (!sentence.empty()) {
+        const size_t comma = sentence.find(',');
+        const auto clause = sentence.substr(0, comma);
+        sentence = comma == std::string_view::npos ? std::string_view{} : sentence.substr(comma + 1);
+        if (contains_word(clause, "no") || contains_word(clause, "not") || contains_word(clause, "never") ||
+            contains_any(clause, {"n't", "n’t", "without ", "would ", "might ", "may ", "could ", "will ", "when ", "unless "})) continue;
+        std::string phrase;
+        size_t i = 0;
+        while (i < clause.size()) {
+            if (!ascii_word(clause[i])) { ++i; continue; }
+            const size_t start = i;
+            while (i < clause.size() && ascii_word(clause[i])) ++i;
+            const auto word = clause.substr(start, i - start);
+            if (!phrase.empty()) phrase += ' ';
+            if (word.find_first_not_of("0123456789") == std::string_view::npos) phrase += '#';
+            else phrase += word;
+        }
+        if (contains_word(phrase, "per turn") || contains_word(phrase, "per turns") ||
+            contains_word(phrase, "token") || contains_word(phrase, "tokens") || contains_word(phrase, "rate limit") ||
+            contains_word(phrase, "request limit") || contains_word(phrase, "request quota") || contains_word(phrase, "daily quota")) continue;
+        if (contains_word(phrase, "turn limit exceeded") || contains_word(phrase, "maximum turns exceeded") ||
+            contains_word(phrase, "max turns reached")) return true;
+        if (!session || !(contains_word(phrase, "reached") || contains_word(phrase, "exceeded") || contains_word(phrase, "exhausted"))) continue;
+        for (const auto* quota : {"turn limit", "turns limit", "maximum turns", "max turns", "maximum number of turns",
+                 "limit of turns", "limit of # turns", "maximum of # turns", "maximum # turns", "max # turns", "limit of # turn"})
+            if (contains_word(phrase, quota)) return true;
+    }
+    return false;
+}
+// 只读标准错误字段；重复关键字段不可用，嵌套业务数据不是错误语义证据。
+bool error_fields(const JsonValue& object, std::string& messages, std::string& codes) {
+    if (!object.is_object()) return false;
+    bool message_seen = false, code_seen = false;
+    for (const auto& kv : object.as_object()) {
+        if (kv.first != "message" && kv.first != "code") continue;
+        bool& seen = kv.first == "message" ? message_seen : code_seen;
+        if (seen) return false;
+        seen = true;
+        if (kv.first == "code" && !kv.second.is_string()) continue;
+        if (!kv.second.is_string()) return false;
+        auto& target = kv.first == "message" ? messages : codes;
+        target += '\n'; target += kv.second.as_string();
+    }
+    return true;
+}
+}
+
+UpstreamErrorCategory classify_upstream_error(std::string_view text) noexcept {
+    try {
+        if (text.empty()) return UpstreamErrorCategory::Unknown;
+        std::string messages, codes;
+        const auto trimmed = go_trim_space(text);
+        if (trimmed.empty()) return UpstreamErrorCategory::Unknown;
+        if (trimmed.front() == '{' || trimmed.front() == '[') {
+            JsonValue error;
+            if (!json_parse(trimmed, error)) return UpstreamErrorCategory::Unknown;
+            ScopedJsonZero guard(error);
+            if (!error_fields(error, messages, codes)) return UpstreamErrorCategory::Unknown;
+            bool seen = false;
+            for (const auto& field : error.as_object()) if (field.first == "error") {
+                if (seen || !error_fields(field.second, messages, codes)) return UpstreamErrorCategory::Unknown;
+                seen = true;
+            }
+        } else messages = trimmed;
+        std::string lower = go_to_lower_utf8(messages), lower_codes = go_to_lower_utf8(codes);
+        bool shared_code = false;
+        for (const auto token : {std::string_view("session_turn_limit_exceeded"), std::string_view("turn_limit_exceeded")}) {
+            if (contains_word(lower_codes, token)) shared_code = true;
+            size_t pos = 0;
+            while ((pos = lower.find(token, pos)) != std::string::npos) {
+                const size_t end = pos + token.size();
+                if ((pos == 0 || !ascii_word(lower[pos - 1])) && (end == lower.size() || !ascii_word(lower[end]))) {
+                    shared_code = true;
+                    lower.replace(pos, token.size(), token.size(), ' ');
+                }
+                pos = end;
+            }
+        }
+        bool turn_limit = false;
+        size_t begin = 0;
+        for (size_t pos = 0; pos <= lower.size();) {
+            size_t width = 0;
+            if (pos == lower.size()) width = 1;
+            else if (contains_any(std::string_view(lower).substr(pos, 1), {".", ";", "!", "?", "\n", "\r"})) width = 1;
+            else if (contains_any(std::string_view(lower).substr(pos, 3), {u8"。", u8"；", u8"！", u8"？"})) width = 3;
+            if (!width) { ++pos; continue; }
+            const std::string_view s(lower.data() + begin, pos - begin);
+            const bool history = contains_any(s, {u8"历史", u8"会话", u8"对话", u8"消息", "history", "conversation", "messages"});
+            const bool rewrite = contains_any(s, {u8"回退", u8"滑窗", u8"滑动窗口", u8"改写", u8"重写", u8"截断", "rollback", "roll back", "sliding window", "rewrite", "rewriting", "truncate", "truncation"});
+            const bool forbidden = contains_any(s, {u8"禁止", u8"不允许", u8"不支持", u8"不能", u8"不可", u8"不得", "forbidden", "prohibited", "not allowed", "not supported", "cannot", "must not"});
+            if ((history && rewrite && forbidden) || contains_any(s, {u8"禁止历史回退", u8"禁止滑窗", u8"禁止历史改写"}))
+                return UpstreamErrorCategory::HistoryRewriteForbidden;
+            const bool uncertain = contains_any(s, {u8"未达到", u8"未达", u8"没有达到", u8"尚未", u8"未超过", u8"未超出", u8"没有超出",
+                "example", "e.g", "if ", "\"", "`", u8"示例", u8"例如", u8"如果", u8"并非", u8"不是", u8"“", u8"‘"});
+            if (!uncertain && !contains_any(s, {u8"令牌上限", u8"令牌限制", u8"速率限制", u8"请求上限", u8"请求配额"})) {
+                const bool exhausted = contains_any(s, {u8"达到上限", u8"已达上限", u8"超过上限", u8"超出限制"});
+                const bool chinese = (explicit_replied_number(s) && exhausted) ||
+                    (contains_any(s, {u8"会话轮数", u8"对话轮数", u8"回复轮数"}) &&
+                     (exhausted || contains_any(s, {u8"已满", u8"耗尽"})));
+                turn_limit = turn_limit || chinese || english_turn_limit(s);
+            }
+            pos += width; begin = pos;
+        }
+        if (turn_limit) return UpstreamErrorCategory::TurnLimit;
+        return shared_code ? UpstreamErrorCategory::AmbiguousTurnLimitCode : UpstreamErrorCategory::Other;
+    } catch (...) { return UpstreamErrorCategory::Unknown; }
+}
+
+bool is_turn_limit_error_text(std::string_view text) {
+    return classify_upstream_error(text) == UpstreamErrorCategory::TurnLimit;
+}
+
+std::string_view error_category_name(UpstreamErrorCategory category) noexcept {
+    switch (category) {
+    case UpstreamErrorCategory::TurnLimit: return "turn_limit";
+    case UpstreamErrorCategory::HistoryRewriteForbidden: return "history_rewrite_forbidden";
+    case UpstreamErrorCategory::AmbiguousTurnLimitCode: return "ambiguous_turn_limit_code";
+    case UpstreamErrorCategory::Other: return "other";
+    default: return "unknown";
+    }
+}
+UpstreamErrorCategory parse_error_category(std::string_view name) noexcept {
+    for (auto category : {UpstreamErrorCategory::TurnLimit, UpstreamErrorCategory::HistoryRewriteForbidden,
+                          UpstreamErrorCategory::AmbiguousTurnLimitCode, UpstreamErrorCategory::Other})
+        if (error_category_name(category) == name) return category;
+    return UpstreamErrorCategory::Unknown;
+}
+std::string_view safe_error_detail(UpstreamErrorCategory category) noexcept {
+    switch (category) {
+    case UpstreamErrorCategory::TurnLimit: return u8"明确轮数超限";
+    case UpstreamErrorCategory::HistoryRewriteForbidden: return u8"禁止历史改写，仅记录";
+    case UpstreamErrorCategory::AmbiguousTurnLimitCode: return u8"错误码含义不明，仅记录";
+    case UpstreamErrorCategory::Other: return u8"其他错误";
+    default: return u8"错误类别未知";
+    }
+}
+std::string_view trigger_record_status_label(const TriggerRecord& rec) noexcept {
+    if (rec.error_category == UpstreamErrorCategory::HistoryRewriteForbidden)
+        return rec.kind == "auto_enrolled" ? u8"历史记录：禁止历史改写；现有规则未变更" : safe_error_detail(rec.error_category);
+    if (rec.error_category == UpstreamErrorCategory::AmbiguousTurnLimitCode)
+        return rec.kind == "auto_enrolled" ? u8"历史记录：错误码含义不明；现有规则未变更" : safe_error_detail(rec.error_category);
+    for (const auto label : {u8"已自动收录并开启折叠", u8"疑似轮数限制，未自动开启", u8"只记不收（非 400 终态）",
+        u8"只记不收（WebSocket 请求）", u8"只记不收（非对话生成入口）", u8"只记不收（已出流后报错）",
+        u8"只记不收（存在多凭据或换模型重试）", u8"只记不收（非静态无刷新凭据家族）",
+        u8"只记不收（目录未就绪或模型存在歧义）", u8"只记不收（自动收录未开启或目录已变化/暂停）",
+        u8"只记不收（早于最近一次删除规则）", u8"只记不收（已人工停用）", u8"只记不收（凭据不在规则范围内）"})
+        if (rec.status_label == label) return label;
+    return safe_error_detail(rec.error_category);
 }
 
 bool has_ws_upgrade_headers(const JsonValue* headers, const JsonValue* metadata) {
@@ -318,7 +480,14 @@ AutoEnrollDecision evaluate_terminal_auto_enroll(const TerminalRequestEvidence& 
     if (ev.outcome != "failed") {
         return AutoEnrollDecision::Ignore;
     }
-    const bool turn_limit = is_turn_limit_error_text(ev.error_message);
+    const auto category = classify_upstream_error(ev.error_message);
+    if (category == UpstreamErrorCategory::HistoryRewriteForbidden ||
+        category == UpstreamErrorCategory::AmbiguousTurnLimitCode) {
+        out_status_label = safe_error_detail(category);
+        out_reason = error_category_name(category);
+        return AutoEnrollDecision::RecordOnly;
+    }
+    const bool turn_limit = category == UpstreamErrorCategory::TurnLimit;
     if (ev.status_code != 400) {
         if (turn_limit) {
             out_status_label = u8"只记不收（非 400 终态）";

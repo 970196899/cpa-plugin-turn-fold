@@ -17,6 +17,8 @@
 #include "gpt_compat.hpp"
 #include "local_http.hpp"
 #include "management.hpp"
+#include "session_observation.hpp"
+#include <shared_mutex>
 
 namespace xctf {
 
@@ -162,7 +164,19 @@ private:
         bool gpt_compat_applied = false;
         std::string gpt_request_digest;
         bool gpt_stream_verified = false;
+        ObservationToken observation;
+        bool observing = false;
     };
+
+    void clear_routes_locked() noexcept;
+    void reset_observation_locked() noexcept;
+    void observation_response(JsonValue& body, std::string& envelope) const noexcept;
+    ObservationRoute observation_route_locked(const std::string& auth_id, std::string_view model) const;
+    std::unique_ptr<SessionObservationStore> observation_;
+    // 正文解析不持业务锁。仅重置摘要随机数时独占，读取者在回到业务锁前释放。
+    mutable std::shared_mutex observation_identity_mu_;
+    bool accept_observations_ = false;
+    uint64_t observation_catalog_lifecycle_ = 0;
 
     HostCallFn host_call_;
     ClockFn clock_fn_;

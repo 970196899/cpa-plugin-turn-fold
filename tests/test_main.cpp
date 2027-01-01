@@ -24,10 +24,15 @@
 #include "provider_autodetect.hpp"
 #include "sha256.hpp"
 #include "state_store.hpp"
+#include "session_observation.hpp"
 
 namespace xctf {
 
 thread_local std::function<void()> gpt_commit_hook, gpt_lifecycle_hook;
+thread_local std::function<void()> observation_construct_hook, observation_publish_hook;
+thread_local int observation_scans = 0;
+void test_observation_construct() { if(auto hook=std::exchange(observation_construct_hook,{}))hook(); }
+void test_observation_publish() { if(auto hook=std::exchange(observation_publish_hook,{}))hook(); }
 
 void test_gpt_before_commit() {
     if (auto hook = std::exchange(gpt_commit_hook, {})) hook();
@@ -9097,6 +9102,687 @@ void test_hot_refresh_verdict_and_alias_remap_gate() {
           CatalogRefreshVerdict::RequireRestart);
 }
 
+uint64_t observation_count(const xctf::JsonValue& value, const char* key);
+const xctf::JsonValue* observation_session(const xctf::JsonValue& snapshot, const std::string& digest);
+void observation_conserved(const xctf::JsonValue& value);
+
+const char* observation_providers = R"(openai-compatibility:
+  - name: observation
+    base-url: https://observation.test/v1
+    api-key-entries: [{api-key: synthetic-observation-A}, {api-key: synthetic-observation-B}]
+    models: [{name: M}, {name: N}]
+  - name: observation-2
+    base-url: https://observation-2.test/v1
+    api-key-entries: [{api-key: synthetic-observation-C}]
+    models: [{name: M}, {name: N}]
+)";
+xctf::JsonValue observation_rpc_event(ZeroConfigFixture& f, const std::string& id, const std::string& session = "PRIVATE_SESSION", const std::string& body = R"({"messages":[{"role":"user","content":"PRIVATE_CHAT"}]})") {
+    using namespace xctf;
+    auto event=f.request_event(id,"M");
+    auto headers=JsonValue::make_object();if(!session.empty())headers.set("X-Claude-Code-Session-Id",JsonValue::make_string(session));
+    event.set("Headers",std::move(headers));event.set("CallerScope",JsonValue::make_string("OPAQUE_SCOPE"));
+    event.set("Body",JsonValue::make_string(base64_encode(body)));return event;
+}
+std::string observation_rpc(xctf::PluginCore& core, const char* method, const xctf::JsonValue& event) {
+    std::string out;CHECK_EQ(core.handle_call(method,xctf::json_stringify(event),out),0);return out;
+}
+void observation_before(xctf::PluginCore& core, xctf::JsonValue event) {
+    auto& fields=event.as_object();fields.erase(std::remove_if(fields.begin(),fields.end(),[](const auto& f){return f.first=="Body";}),fields.end());
+    (void)observation_rpc(core,"request.intercept_before",event);
+}
+void observation_complete(xctf::PluginCore& core, const std::string& id, const char* outcome="succeeded") {
+    using namespace xctf;
+    auto e=JsonValue::make_object();e.set("RequestID",JsonValue::make_string(id));e.set("Outcome",JsonValue::make_string(outcome));
+    e.set("StatusCode",JsonValue::make_int(std::string(outcome)=="succeeded"?200:500));
+    (void)observation_rpc(core,"request.complete",e);
+}
+xctf::JsonValue observation_rpc_state(xctf::PluginCore& core) {
+    auto panel=management_call(core,"GET","/state").body;
+    const auto* obs=panel.find("session_observation");CHECK(obs&&obs->is_object());
+    const auto* available=obs&&obs->is_object()?obs->find("available"):nullptr;
+    CHECK(available&&available->is_bool());
+    return obs&&obs->is_object()?*obs:xctf::JsonValue::make_object();
+}
+void test_session_observation_rpc_terminals() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);ZeroConfigFixture f(observation_providers,{"M"},false,false,97,60);
+    auto initial=observation_rpc_state(*f.core);if(!initial.find("available"))return;CHECK(initial.find("available")->as_bool());
+    auto event=observation_rpc_event(f,"before-cancel");observation_before(*f.core,event);
+    observation_complete(*f.core,"before-cancel","canceled");
+    auto state=observation_rpc_state(*f.core);const auto* sessions=state.find("sessions"),*u=state.find("unattributed");
+    CHECK(sessions&&sessions->is_array()&&sessions->as_array().empty());CHECK(u);if(!u)return;
+    CHECK_EQ(observation_count(*u,"canceled"),uint64_t(1));CHECK_EQ(observation_count(*u,"in_flight"),uint64_t(0));
+    for(const char* outcome:{"succeeded","failed","canceled","rejected","success"}) {
+        auto e=observation_rpc_event(f,outcome);observation_before(*f.core,e);
+        CHECK_EQ(observation_rpc(*f.core,"request.intercept_after",e),std::string(R"({"ok":true,"result":{}})"));
+        auto response=JsonValue::make_object();response.set("RequestID",JsonValue::make_string(outcome));
+        response.set("StatusCode",JsonValue::make_int(200));response.set("Body",JsonValue::make_string(base64_encode("{}")));
+        (void)observation_rpc(*f.core,"response.intercept_after",response);
+        response.set("ChunkIndex",JsonValue::make_int(0));(void)observation_rpc(*f.core,"response.intercept_stream_chunk",response);
+        state=observation_rpc_state(*f.core);sessions=state.find("sessions");CHECK(sessions&&sessions->is_array()&&sessions->as_array().size()==1);if(!sessions||sessions->as_array().empty())return;
+        CHECK_EQ(observation_count(sessions->as_array()[0],"in_flight"),uint64_t(1));
+        observation_complete(*f.core,outcome,outcome);const auto once=json_stringify(observation_rpc_state(*f.core));
+        observation_complete(*f.core,outcome,outcome);CHECK_EQ(json_stringify(observation_rpc_state(*f.core)),once);
+    }
+    state=observation_rpc_state(*f.core);sessions=state.find("sessions");CHECK(sessions&&sessions->is_array()&&sessions->as_array().size()==1);if(!sessions||sessions->as_array().empty())return;
+    const auto& row=sessions->as_array()[0];observation_conserved(row);
+    CHECK_EQ(observation_count(row,"started"),uint64_t(5));CHECK_EQ(observation_count(row,"succeeded"),uint64_t(1));
+    CHECK_EQ(observation_count(row,"failed"),uint64_t(2));CHECK_EQ(observation_count(row,"rejected"),uint64_t(1));
+    CHECK_EQ(observation_count(row,"canceled"),uint64_t(1));CHECK_EQ(observation_count(row,"terminal_unknown"),uint64_t(1));
+    for(const auto& c:std::vector<std::pair<const char*,const char*>>{{"openai","/v1/chat/completions"},{"openai-response","/v1/responses"},{"codex","/backend-api/codex/responses"}}) {
+        auto e=observation_rpc_event(f,c.first,c.first,c.first==std::string("openai")?R"({"messages":[{"role":"user","content":"x"}]})":R"({"input":"x"})");
+        e.set("SourceFormat",JsonValue::make_string(c.first));e.find("Metadata")->set("request_path",JsonValue::make_string(c.second));
+        observation_before(*f.core,e);(void)observation_rpc(*f.core,"request.intercept_after",e);observation_complete(*f.core,c.first);
+    }
+    auto folded=observation_rpc_event(f,"folded","FOLDED",make_claude_tool_req(97));observation_before(*f.core,folded);
+    auto output=observation_rpc(*f.core,"request.intercept_after",folded);JsonValue env;CHECK(json_parse(output,env));
+    CHECK(env.find("result")&&env.find("result")->find("Body"));observation_complete(*f.core,"folded");
+    state=observation_rpc_state(*f.core);sessions=state.find("sessions");CHECK(sessions&&sessions->is_array());if(!sessions||!sessions->is_array())return;
+    bool found=false;for(const auto& r:sessions->as_array())if(observation_count(r,"folded_requests")==1){found=true;CHECK_EQ(observation_count(r,"tool_call_count"),uint64_t(97));CHECK_EQ(observation_count(r,"last_folded_turns"),uint64_t(37));}
+    CHECK(found);
+    auto excluded=observation_rpc_event(f,"excluded");excluded.find("Metadata")->set("request_path",JsonValue::make_string("/v1/messages/count_tokens"));
+    const auto same=json_stringify(state);observation_before(*f.core,excluded);(void)observation_rpc(*f.core,"request.intercept_after",excluded);observation_complete(*f.core,"excluded");
+    CHECK_EQ(json_stringify(observation_rpc_state(*f.core)),same);
+    for(const auto* excluded_id:{"ws","internal"}) {
+        auto other=observation_rpc_event(f,excluded_id);
+        if(std::string(excluded_id)=="ws")other.find("Headers")->set("Upgrade",JsonValue::make_string("websocket"));
+        else other.find("Metadata")->set("source",JsonValue::make_string("plugin_host_model_callback"));
+        observation_before(*f.core,other);(void)observation_rpc(*f.core,"request.intercept_after",other);observation_complete(*f.core,excluded_id);
+        CHECK_EQ(json_stringify(observation_rpc_state(*f.core)),same);
+    }
+    auto concurrent=observation_rpc_event(f,"concurrent");observation_before(*f.core,concurrent);(void)observation_rpc(*f.core,"request.intercept_after",concurrent);
+    const std::string terminal=R"({"RequestID":"concurrent","Outcome":"succeeded"})";
+    auto work=[&]{std::string out;return f.core->handle_call("request.complete",terminal,out);};
+    auto a=std::async(std::launch::async,work),b=std::async(std::launch::async,work);CHECK_EQ(a.get(),0);CHECK_EQ(b.get(),0);
+    state=observation_rpc_state(*f.core);sessions=state.find("sessions");CHECK(sessions&&sessions->is_array());if(!sessions)return;
+    uint64_t successes=0;for(const auto& r:sessions->as_array())successes+=observation_count(r,"succeeded");CHECK_EQ(successes,uint64_t(6));
+}
+void test_session_observation_rpc_isolation_and_retries() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);ZeroConfigFixture f(observation_providers,{},false,false,97,60);
+    auto state=observation_rpc_state(*f.core);if(!state.find("available"))return;CHECK(state.find("available")->as_bool());
+    for(const auto& c:std::vector<std::pair<const char*,const char*>>{{"child-A",R"({"metadata":{"agent_id":"child-A"},"messages":[]})"},
+        {"child-B",R"({"metadata":{"user_id":"{\"session_id\":\"ROOT\",\"agent_id\":\"child-B\"}"},"messages":[]})"},{"main",R"({"messages":[]})"}}) {
+        auto e=observation_rpc_event(f,c.first,"ROOT",c.second);observation_before(*f.core,e);(void)observation_rpc(*f.core,"request.intercept_after",e);
+    }
+    state=observation_rpc_state(*f.core);auto* rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==3);if(!rows||!rows->is_array())return;
+    for(const auto& row:rows->as_array()){CHECK_EQ(observation_count(row,"started"),uint64_t(1));CHECK_EQ(observation_count(row,"in_flight"),uint64_t(1));}
+    for(const char* id:{"child-A","child-B","main"})observation_complete(*f.core,id);
+    auto e=observation_rpc_event(f,"retry","RETRIES");observation_before(*f.core,e);observation_before(*f.core,e);
+    (void)observation_rpc(*f.core,"request.intercept_after",e);(void)observation_rpc(*f.core,"request.intercept_after",e);
+    e.find("Metadata")->set("selected_auth_id",JsonValue::make_string(f.auth(1)));
+    (void)observation_rpc(*f.core,"request.intercept_after",e);
+    e.find("Metadata")->set("selected_auth_id",JsonValue::make_string(f.catalog.providers.back().credentials.front().auth_id));
+    (void)observation_rpc(*f.core,"request.intercept_after",e);e.set("Model",JsonValue::make_string("N"));
+    (void)observation_rpc(*f.core,"request.intercept_after",e);observation_complete(*f.core,"retry");
+    state=observation_rpc_state(*f.core);rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==4);if(!rows||!rows->is_array())return;
+    if(rows->as_array().empty())return;
+    const auto& row=rows->as_array().back();CHECK_EQ(observation_count(row,"started"),uint64_t(1));CHECK_EQ(observation_count(row,"after_auth_observations"),uint64_t(5));
+    const auto* groups=row.find("groups"),*u=row.find("route_unattributed");CHECK(groups&&groups->is_array()&&groups->as_array().size()==4);CHECK(u);if(!u)return;
+    if(groups && groups->is_array() && groups->as_array().size()==4) {
+        const auto& g=groups->as_array();
+        const auto field=[&](size_t i,const char* key){const auto* v=g[i].find(key);CHECK(v&&v->is_string());return v?v->as_string():std::string();};
+        CHECK_EQ(field(0,"public_provider_key"),field(1,"public_provider_key"));
+        CHECK(field(0,"credential_digest")!=field(1,"credential_digest"));
+        CHECK(field(1,"public_provider_key")!=field(2,"public_provider_key"));
+        CHECK_EQ(field(2,"execution_model"),std::string("M"));CHECK_EQ(field(3,"execution_model"),std::string("N"));
+        for(const auto& g_row:g){observation_conserved(g_row);CHECK_EQ(observation_count(g_row,"started"),uint64_t(0));}
+    }
+    CHECK_EQ(observation_count(*u,"succeeded"),uint64_t(1));
+    auto noid=observation_rpc_event(f,"unattributed","");observation_before(*f.core,noid);(void)observation_rpc(*f.core,"request.intercept_after",noid);observation_complete(*f.core,"unattributed");
+    auto other=observation_rpc_event(f,"other-caller","ROOT");other.set("CallerScope",JsonValue::make_string("OTHER_SCOPE"));observation_before(*f.core,other);(void)observation_rpc(*f.core,"request.intercept_after",other);observation_complete(*f.core,"other-caller");
+    state=observation_rpc_state(*f.core);rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==5);u=state.find("unattributed");CHECK(u);if(!u)return;
+    CHECK_EQ(observation_count(*u,"succeeded"),uint64_t(1));
+    if(!rows||!rows->is_array())return;
+    for(const auto& r:rows->as_array()){const auto* retry=r.find("client_retry_count");CHECK(retry&&retry->is_null());observation_conserved(r);}
+    auto body_only=observation_rpc_event(f,"body-only","",R"({"conversation_id":"PRIVATE_BODY_ONLY","messages":[]})");
+    body_only.find("Metadata")->set("selected_auth_id",JsonValue::make_string("unknown-auth"));
+    observation_before(*f.core,body_only);(void)observation_rpc(*f.core,"request.intercept_after",body_only);observation_complete(*f.core,"body-only");
+    state=observation_rpc_state(*f.core);rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==6);
+    if(!rows||!rows->is_array()||rows->as_array().empty())return;
+    const auto& unknown=rows->as_array().back();const auto* unknown_route=unknown.find("route_unattributed");
+    CHECK(unknown_route&&observation_count(*unknown_route,"succeeded")==1);
+    auto missing=observation_rpc_event(f,"", "NO_REQUEST_ID");observation_before(*f.core,missing);
+    state=observation_rpc_state(*f.core); const auto* uncorrelated=state.find("uncorrelated_requests_present");CHECK(uncorrelated&&uncorrelated->as_bool());
+}
+void test_session_observation_rpc_lru_reload_and_context_drop() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);ZeroConfigFixture f(observation_providers,{},false,false,97,60);
+    auto state=observation_rpc_state(*f.core);if(!state.find("available"))return;CHECK(state.find("available")->as_bool());
+    {
+        ZeroConfigFixture rename(R"(api-keys:
+  claude:
+    - name: original-site
+      base-url: https://rename.test
+      keys: [{api-key: fixed-synthetic}]
+      models: [{name: M}]
+)",{"M"},false,false,97,60);
+        auto gate=std::make_shared<RefreshTestGate>();ProviderCatalog next;
+        {
+            std::lock_guard<std::mutex> lock(rename.inputs_mu);
+            const auto pos=rename.yaml.find("original-site");CHECK(pos!=std::string::npos);if(pos==std::string::npos)return;
+            rename.yaml.replace(pos,sizeof("original-site")-1,"renamed-site");
+            CHECK(extract_provider_catalog(rename.yaml,next));
+            rename.before_disk_read=[gate]{gate->block_once();};
+        }
+        CHECK(!next.providers.empty());if(next.providers.empty())return;
+        CHECK_EQ(next.providers[0].credentials[0].auth_id,rename.auth());
+        CHECK(next.providers[0].provider_key!=rename.catalog.providers[0].provider_key);
+        std::string result;CHECK_EQ(rename.core->handle_call("plugin.reconfigure","{\"config_yaml\":\""+base64_encode(rename.plugin)+"\"}",result),0);
+        CHECK(gate->entered_signal.wait_for(std::chrono::seconds(2))==std::future_status::ready);
+        const auto request=[&](const char* id){auto event=observation_rpc_event(rename,id,"during-reload");observation_before(*rename.core,event);
+            (void)observation_rpc(*rename.core,"request.intercept_after",event);observation_complete(*rename.core,id);};
+        request("pending-directory");const auto window=observation_rpc_state(*rename.core);gate->release.set_value();
+        CHECK_EQ(management_call(*rename.core,"POST","/refresh").status,200);CHECK(!gate->timed_out);
+        const auto* pending=window.find("sessions");CHECK(pending&&pending->is_array()&&pending->as_array().size()==1);
+        if(pending&&pending->is_array()&&!pending->as_array().empty()) {
+            const auto& item=pending->as_array().front();const auto* groups=item.find("groups"),*unassigned=item.find("route_unattributed");
+            CHECK(groups&&groups->is_array()&&groups->as_array().empty());CHECK(unassigned&&observation_count(*unassigned,"succeeded")==1);
+        }
+        request("published-directory");const auto after=observation_rpc_state(*rename.core);const auto* published=after.find("sessions");
+        CHECK(published&&published->is_array()&&published->as_array().size()==1);
+        if(published&&published->is_array()&&!published->as_array().empty()) {
+            const auto& item=published->as_array().front();const auto* groups=item.find("groups");
+            CHECK(groups&&groups->is_array()&&groups->as_array().size()==1);
+            if(groups&&groups->is_array()&&!groups->as_array().empty()) {
+                const auto* key=groups->as_array().front().find("public_provider_key");
+                CHECK(key&&key->as_string()==public_provider_key(next.providers[0].provider_key));
+            }
+        }
+    }
+    auto first=observation_rpc_event(f,"old","SESSION-1");observation_before(*f.core,first);(void)observation_rpc(*f.core,"request.intercept_after",first);
+    state=observation_rpc_state(*f.core);auto* rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==1);if(!rows||rows->as_array().empty())return;
+    const auto* d=rows->as_array()[0].find("session_digest");CHECK(d&&d->is_string());if(!d)return;const auto old_digest=d->as_string();
+    for(int i=2;i<=51;++i){auto e=observation_rpc_event(f,"lru-"+std::to_string(i),"SESSION-"+std::to_string(i));observation_before(*f.core,e);(void)observation_rpc(*f.core,"request.intercept_after",e);observation_complete(*f.core,"lru-"+std::to_string(i));(void)observation_rpc_state(*f.core);}
+    state=observation_rpc_state(*f.core);CHECK(!observation_session(state,old_digest));CHECK_EQ(observation_count(state,"evicted_sessions"),uint64_t(1));
+    auto replacement=observation_rpc_event(f,"replacement","SESSION-1");observation_before(*f.core,replacement);(void)observation_rpc(*f.core,"request.intercept_after",replacement);
+    const auto before=json_stringify(observation_rpc_state(*f.core));observation_complete(*f.core,"old");CHECK_EQ(json_stringify(observation_rpc_state(*f.core)),before);
+    std::string out;CHECK_EQ(f.core->handle_call("plugin.reconfigure","{\"config_yaml\":\""+base64_encode(f.plugin)+"\"}",out),0);
+    state=observation_rpc_state(*f.core);rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().empty());
+    const auto clean=json_stringify(state);observation_before(*f.core,replacement);(void)observation_rpc(*f.core,"request.intercept_after",replacement);observation_complete(*f.core,"replacement");CHECK_EQ(json_stringify(observation_rpc_state(*f.core)),clean);
+    CHECK_EQ(management_call(*f.core,"POST","/refresh").status,200);
+    auto event=observation_rpc_event(f,"capacity","CAPACITY");
+    for(int i=0;i<4097;++i){event.set("RequestID",JsonValue::make_string("capacity-"+std::to_string(i)));observation_before(*f.core,event);(void)observation_rpc(*f.core,"request.intercept_after",event);}
+    state=observation_rpc_state(*f.core);rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==1);if(!rows||rows->as_array().empty())return;
+    CHECK_EQ(observation_count(rows->as_array()[0],"started"),uint64_t(4097));CHECK_EQ(observation_count(rows->as_array()[0],"in_flight"),uint64_t(4096));CHECK_EQ(observation_count(rows->as_array()[0],"terminal_unknown"),uint64_t(1));
+    observation_complete(*f.core,"capacity-0");
+    CHECK_EQ(f.core->handle_call("plugin.quiesce","{}",out),0);state=observation_rpc_state(*f.core);rows=state.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().empty());
+}
+void test_session_observation_rpc_fail_open() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);ZeroConfigFixture f(observation_providers,{},false,false,97,60);
+    auto state=observation_rpc_state(*f.core);if(!state.find("available"))return;CHECK(state.find("available")->as_bool());
+    for(const auto fault:{ObservationTestFault::Identify,ObservationTestFault::Metrics,ObservationTestFault::Prepare,ObservationTestFault::Commit,ObservationTestFault::None}) {
+        const std::string id="fault-"+std::to_string(static_cast<int>(fault));auto e=observation_rpc_event(f,id);observation_before(*f.core,e);
+        observation_scans=0;
+        if(fault==ObservationTestFault::None)observation_publish_hook=[] {throw std::runtime_error("PRIVATE_FAULT");};
+        observation_test_fault=fault;const auto out=observation_rpc(*f.core,"request.intercept_after",e);
+        CHECK_EQ(out,std::string(R"({"ok":true,"result":{}})"));CHECK(observation_test_fault==ObservationTestFault::None);
+        CHECK_EQ(observation_scans,1);CHECK(!observation_publish_hook);observation_test_fault=ObservationTestFault::None;
+        observation_complete(*f.core,id);state=observation_rpc_state(*f.core);
+        const auto* rows=state.find("sessions");CHECK(rows&&rows->is_array());if(!rows)return;
+        for(const auto& row:rows->as_array()){observation_conserved(row);CHECK_EQ(observation_count(row,"in_flight"),uint64_t(0));}
+    }
+    {
+        ZeroConfigFixture folded(observation_providers,{"M"},false,false,97,60);
+        const auto send=[&](const char* id,const std::string& body,bool matched) {
+            auto event=observation_rpc_event(folded,id,"same",body);
+            if(!matched)event.set("Model",JsonValue::make_string("N"));
+            observation_before(*folded.core,event);observation_scans=0;
+            const auto response=observation_rpc(*folded.core,"request.intercept_after",event);
+            CHECK_EQ(observation_scans,1);
+            observation_complete(*folded.core,id);return response;
+        };
+        const auto large=make_claude_tool_req(97);
+        const auto normal=send("normal-fold",large,true);
+        CHECK(normal.find("\"Body\"")!=std::string::npos);
+        observation_publish_hook=[] {throw std::bad_alloc();};
+        CHECK_EQ(send("failed-publish",large,true),normal);CHECK(!observation_publish_hook);
+        const std::string pass=R"({"ok":true,"result":{}})";
+        CHECK_EQ(send("tiny","{}",false),pass);
+        CHECK_EQ(send("unmatched",make_claude_chat_req(3),false),pass);
+        CHECK_EQ(send("bad","{",true),pass);
+        CHECK_EQ(send("no-content",R"({"messages":[{"role":"assistant"}]})",false),pass);
+        const auto view=observation_rpc_state(*folded.core);
+        const auto* list=view.find("sessions");CHECK(list&&list->is_array()&&!list->as_array().empty());
+        if(list&&list->is_array()&&!list->as_array().empty()) {
+            const auto& item=list->as_array().back();const auto* count=item.find("message_count");
+            CHECK(count&&count->is_null());CHECK(item.find("observation_incomplete")&&item.find("observation_incomplete")->as_bool());
+        }
+    }
+    observation_test_fault=ObservationTestFault::Snapshot;auto failed=management_call(*f.core,"GET","/state");CHECK_EQ(failed.status,200);
+    const auto* obs=failed.body.find("session_observation");CHECK(!obs||(obs->find("available")&&!obs->find("available")->as_bool()));
+    observation_construct_hook=[] {throw std::bad_alloc();};
+    PluginCore unavailable(nullptr, nullptr);std::string out;CHECK_EQ(unavailable.handle_call("plugin.register","{}",out),0);
+    state=observation_rpc_state(unavailable);const auto* available=state.find("available");CHECK(available&&available->is_bool()&&!available->as_bool());
+    observation_test_fault=ObservationTestFault::None;
+    std::lock_guard<std::mutex> lock(f.inputs_mu);for(const auto& log:f.host_logs)CHECK(log.find("PRIVATE_CHAT")==std::string::npos&&log.find("PRIVATE_SESSION")==std::string::npos);
+}
+void test_session_observation_management_memory_only() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);ZeroConfigFixture f(observation_providers,{},false,false,97,60);
+    auto state=observation_rpc_state(*f.core);if(!state.find("available"))return;CHECK(state.find("available")->as_bool());
+    auto e=observation_rpc_event(f,"PRIVATE_REQUEST_ID");observation_before(*f.core,e);(void)observation_rpc(*f.core,"request.intercept_after",e);observation_complete(*f.core,"PRIVATE_REQUEST_ID");
+    auto panel=management_call(*f.core,"GET","/state").body;const auto revision=json_stringify(*panel.find("ui_revision"));
+    const auto snapshot=json_stringify(observation_rpc_state(*f.core));
+    for(int i=0;i<4;++i){CHECK_EQ(json_stringify(observation_rpc_state(*f.core)),snapshot);CHECK_EQ(json_stringify(*management_call(*f.core,"GET","/state").body.find("ui_revision")),revision);}
+    for(const char* secret:{"PRIVATE_REQUEST_ID","PRIVATE_CHAT","PRIVATE_SESSION","synthetic-observation-A","OPAQUE_SCOPE"})CHECK(snapshot.find(secret)==std::string::npos);
+    const std::string path=f.dir+"\\xingchi-turn-fold-data\\state.json";std::string disk,sha,error;CHECK(read_stable_disk_file(path,disk,sha,error));
+    CHECK(disk.find("session_observation")==std::string::npos);CHECK(disk.find("session_digest")==std::string::npos);
+    auto obs=observation_rpc_state(*f.core);const auto* rows=obs.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().size()==1);if(!rows||rows->as_array().empty())return;
+    const auto* digest=rows->as_array()[0].find("session_digest");CHECK(digest&&digest->is_string());if(digest)CHECK(disk.find(digest->as_string())==std::string::npos);
+    PersistedState persisted;bool unsupported=false;CHECK(deserialize_persisted_state(disk,persisted,unsupported));
+    CHECK(serialize_persisted_state(persisted).find("session_observation")==std::string::npos);
+    f.core->shutdown();f.core.reset();++f.boot->created_at;f.start();obs=observation_rpc_state(*f.core);rows=obs.find("sessions");CHECK(rows&&rows->is_array()&&rows->as_array().empty());
+    PluginCore legacy(nullptr, nullptr);std::string out;CHECK_EQ(legacy.handle_call("plugin.register","{}",out),0);CHECK(observation_rpc_state(legacy).find("available"));
+}
+
+xctf::JsonValue observation_envelope(const std::string& session = "PRIVATE_SESSION", const std::string& scope = "OPAQUE_SCOPE") {
+    using namespace xctf;
+    JsonValue e = JsonValue::make_object(), h = JsonValue::make_object();
+    e.set("CallerScope", JsonValue::make_string(scope));
+    if (!session.empty()) h.set("X-Claude-Code-Session-Id", JsonValue::make_string(session));
+    e.set("Headers", std::move(h));
+    return e;
+}
+uint64_t observation_count(const xctf::JsonValue& value, const char* key) {
+    const auto* field = value.find(key); int64_t n = -1;
+    const bool valid = field && field->is_number() && field->as_int64(n) && n >= 0;
+    CHECK(valid);
+    return valid ? static_cast<uint64_t>(n) : UINT64_MAX;
+}
+const xctf::JsonValue* observation_session(const xctf::JsonValue& snapshot, const std::string& digest) {
+    const auto* a = snapshot.find("sessions");
+    CHECK(a && a->is_array()); if (!a || !a->is_array()) return nullptr;
+    for (const auto& row : a->as_array()) {
+        const auto* d = row.find("session_digest");
+        if (d && d->is_string() && d->as_string() == digest) return &row;
+    }
+    return nullptr;
+}
+void observation_conserved(const xctf::JsonValue& c) {
+    CHECK_EQ(observation_count(c, "started"), observation_count(c, "succeeded") + observation_count(c, "failed") +
+        observation_count(c, "canceled") + observation_count(c, "in_flight") + observation_count(c, "terminal_unknown"));
+    CHECK(observation_count(c, "rejected") <= observation_count(c, "failed"));
+}
+void test_observation_identity_and_metrics() {
+    using namespace xctf;
+    SessionObservationStore s(1), other(1);
+    auto e = observation_envelope();
+    auto pending = s.identify(e, R"({"metadata":{"agent_id":"fake-before"}})", ObservationBodyVisibility::Unavailable);
+    CHECK(pending.state == ObservationIdentityState::PendingEvidence); CHECK(pending.digest.empty());
+    const auto identity = [&](const std::string& body) { return s.identify(e, body, ObservationBodyVisibility::Complete); };
+    auto main = identity(R"({"messages":[]})");
+    CHECK(main.state == ObservationIdentityState::Resolved); CHECK_EQ(main.digest.size(), size_t(64));
+    CHECK_EQ(main.digest, identity(R"({"metadata":{"agent_id":"main"}})").digest);
+    auto a = identity(R"({"metadata":{"agent_id":"child-A"}})");
+    auto b = identity(R"({"metadata":{"user_id":"{\"session_id\":\"PRIVATE_SESSION\",\"agent_id\":\"child-B\"}"}})");
+    CHECK(a.state == ObservationIdentityState::Resolved && b.state == ObservationIdentityState::Resolved);
+    CHECK(a.digest != b.digest && a.digest != main.digest && b.digest != main.digest);
+    CHECK(main.digest != other.identify(e, "{}", ObservationBodyVisibility::Complete).digest);
+    CHECK(main.digest != s.identify(observation_envelope("PRIVATE_SESSION", "OTHER_SCOPE"), "{}", ObservationBodyVisibility::Complete).digest);
+    for (const char* bad : {"", "{", R"({"session_id":"OTHER"})", R"({"metadata":{"agent_id":"a","subagent_id":"b"}})",
+         R"({"metadata":{"agent_id":"a","agent_id":"a"}})", R"({"session_id":null})", R"({"metadata":{"agent_id":"a\n"}})"}) {
+        auto x = identity(bad); CHECK(x.state != ObservationIdentityState::Resolved); CHECK(x.digest.empty());
+    }
+    CHECK(s.identify(e, "{}", ObservationBodyVisibility::Invalid).digest.empty());
+    auto missing = observation_envelope("");
+    for (const char* body : {"{}", R"({"user_id":"PRIVATE_SESSION","prompt_cache_key":"PRIVATE_SESSION","messages":[]})",
+         R"({"metadata":{"user_id":"not-a-session"}})"})
+        CHECK(s.identify(missing, body, ObservationBodyVisibility::Complete).digest.empty());
+    for (const char* header : {"Session-Id", "Session_id", "X-Session-Id", "X-Conversation-Id", "X-Thread-Id"}) {
+        auto h = observation_envelope(""); h.find("Headers")->set(header, JsonValue::make_string("PRIVATE_SESSION"));
+        auto id = s.identify(h, "{}", ObservationBodyVisibility::Complete);
+        CHECK(id.state == ObservationIdentityState::Resolved); CHECK(id.digest != main.digest);
+    }
+    auto headers = observation_envelope();
+    headers.find("Headers")->as_object().emplace_back("x-claude-code-session-id", JsonValue::make_string("DIFFERENT"));
+    CHECK(s.identify(headers, "{}", ObservationBodyVisibility::Complete).state == ObservationIdentityState::Conflict);
+    auto badscope = e; auto meta = JsonValue::make_object(); meta.set("caller_scope", JsonValue::make_string("DIFFERENT")); badscope.set("Metadata", meta);
+    CHECK(s.identify(badscope, "{}", ObservationBodyVisibility::Complete).digest.empty());
+    auto body_only = s.identify(missing, R"({"metadata":{"user_id":"user_session_abcd-123"}})", ObservationBodyVisibility::Complete);
+    CHECK(body_only.state == ObservationIdentityState::Resolved);
+
+    struct MetricsCase { const char* format; const char* body; uint64_t m, a, t, r; };
+    for (const auto& c : std::vector<MetricsCase>{
+        {"claude", R"({"messages":[{"role":"user","content":"PRIVATE_CHAT"},{"role":"assistant","content":[{"type":"tool_use","input":{"type":"tool_use"}}]},{"role":"user","content":[{"type":"tool_result","content":"PRIVATE_RESULT"}]}]})",3,1,1,1},
+        {"openai", R"({"messages":[{"role":"assistant","tool_calls":[{"function":{"arguments":"PRIVATE_ARGS"}}]},{"role":"tool","content":"x"},{"role":"assistant","function_call":{"name":"old"}}]})",3,2,2,1},
+        {"openai-response", R"({"input":[{"type":"message","role":"user","content":"x"},{"type":"message","role":"assistant","content":[]},{"type":"function_call","arguments":"PRIVATE_ARGS"},{"type":"custom_tool_call_output","output":"x"}]})",2,1,1,1},
+        {"codex", R"({"input":"hello"})",1,0,0,0}}) {
+        auto m = measure_observation_input(c.format, c.body); CHECK(!m.incomplete);
+        CHECK(m.message_count && m.assistant_message_count && m.tool_call_count && m.tool_result_count);
+        if (!m.message_count || !m.assistant_message_count || !m.tool_call_count || !m.tool_result_count) continue;
+        CHECK_EQ(*m.message_count,c.m); CHECK_EQ(*m.assistant_message_count,c.a); CHECK_EQ(*m.tool_call_count,c.t); CHECK_EQ(*m.tool_result_count,c.r);
+    }
+    for (const auto& sample : std::vector<std::pair<const char*,const char*>>{
+        {"claude", R"({"messages":[{"role":"assistant"}]})"},
+        {"openai-response", R"({"input":[{"type":"message","content":"x"}]})"},
+        {"codex", R"({"input":[{"type":"message","role":"not-a-role","content":"x"}]})"},
+        {"openai", R"({"messages":[{"role":"assistant","content":[{"type":"tool_use"}]}]})"}}) {
+        auto m=measure_observation_input(sample.first,sample.second);
+        CHECK(m.incomplete && !m.message_count && !m.assistant_message_count && !m.tool_call_count && !m.tool_result_count);
+    }
+    auto tool_only=measure_observation_input("openai",R"({"messages":[{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]}]})");
+    CHECK(!tool_only.incomplete && tool_only.tool_call_count==1);
+    for (const char* bad : {"{", "{}", R"({"messages":[],"messages":[]})", R"({"messages":[{"role":"assistant","content":4}]})"}) {
+        auto m = measure_observation_input("claude", bad); CHECK(m.incomplete); CHECK(!m.message_count);
+    }
+}
+void test_observation_store_terminals_and_routes() {
+    using namespace xctf;
+    SessionObservationStore s(1);
+    auto e = observation_envelope();
+    auto id = s.identify(e, "{}", ObservationBodyVisibility::Complete);
+    auto pending = s.identify(e, "", ObservationBodyVisibility::Unavailable);
+    auto route_a = s.route("public-A", "PRIVATE_CREDENTIAL_A", "M(high)");
+    auto route_b = s.route("public-A", "PRIVATE_CREDENTIAL_B", "M(high)");
+    auto route_c = s.route("public-A", "PRIVATE_CREDENTIAL_A", "M(low)");
+    auto m = measure_observation_input("claude", R"({"messages":[{"role":"user","content":"PRIVATE_CHAT"}]})");
+    ObservationAttempt attempt{id, route_a, m, ObservationFold::NotFolded, 0};
+    auto t = s.begin({1, 10, pending});
+    auto snap = s.snapshot();
+    const auto* sessions = snap.find("sessions"); CHECK(sessions && sessions->is_array() && sessions->as_array().empty());
+    const auto* u = snap.find("unattributed"); CHECK(u); if (!u) return;
+    CHECK_EQ(observation_count(*u,"started"), uint64_t(1)); CHECK_EQ(observation_count(*u,"in_flight"), uint64_t(1));
+    s.observe_attempt(t, attempt, 20); s.observe_attempt(t, attempt, 21);
+    snap = s.snapshot(); u = snap.find("unattributed"); CHECK(u); if (!u) return;
+    CHECK_EQ(observation_count(*u,"started"), uint64_t(0));
+    auto* row = observation_session(snap,id.digest); CHECK(row); if (!row) return;
+    CHECK_EQ(observation_count(*row,"started"),uint64_t(1)); CHECK_EQ(observation_count(*row,"after_auth_observations"),uint64_t(2));
+    s.touch(t,22); snap=s.snapshot(); row=observation_session(snap,id.digest); CHECK(row); if(!row)return;
+    const auto* active=row->find("groups"); CHECK(active&&active->is_array()&&active->as_array().size()==1);
+    if(active&&active->is_array()&&!active->as_array().empty())CHECK_EQ(observation_count(active->as_array().front(),"last_activity_ms"),uint64_t(22));
+    auto before_cancel = s.begin({2,22,pending});
+    s.finish(before_cancel, ObservationOutcome::Canceled, UpstreamErrorCategory::Unknown, 23);
+    s.finish(before_cancel, ObservationOutcome::Canceled, UpstreamErrorCategory::Unknown, 24);
+    attempt.route = route_b; s.observe_attempt(t,attempt,25);
+    attempt.route = route_c; s.observe_attempt(t,attempt,26);
+    s.finish(t,ObservationOutcome::Failed,UpstreamErrorCategory::TurnLimit,30);
+    const auto once = json_stringify(s.snapshot());
+    s.finish(t,ObservationOutcome::Succeeded,UpstreamErrorCategory::Unknown,100);
+    CHECK_EQ(json_stringify(s.snapshot()),once);
+    snap = s.snapshot(); row=observation_session(snap,id.digest); CHECK(row); if (!row) return;
+    CHECK_EQ(observation_count(*row,"failed"),uint64_t(1)); observation_conserved(*row);
+    const auto* groups=row->find("groups"), *unknown=row->find("route_unattributed");
+    CHECK(groups && groups->is_array() && groups->as_array().size()==3); CHECK(unknown);
+    if (!groups || !groups->is_array() || !unknown) return;
+    CHECK_EQ(observation_count(*unknown,"failed"),uint64_t(1));
+    for (const auto& group: groups->as_array()) { observation_conserved(group); CHECK_EQ(observation_count(group,"started"),uint64_t(0)); }
+    u=snap.find("unattributed"); CHECK(u); if (!u) return;
+    CHECK_EQ(observation_count(*u,"canceled"),uint64_t(1)); observation_conserved(*u);
+    for (const auto& item : std::vector<std::pair<const char*,ObservationOutcome>>{{"succeeded",ObservationOutcome::Succeeded},{"failed",ObservationOutcome::Failed},
+         {"rejected",ObservationOutcome::Rejected},{"canceled",ObservationOutcome::Canceled},{"success",ObservationOutcome::Unknown}}) {
+        CHECK(parse_observation_outcome(item.first)==item.second);
+        auto token=s.begin({3,40,id}); attempt.route=route_a; s.observe_attempt(token,attempt,41);
+        s.finish(token,item.second,UpstreamErrorCategory::Other,42);
+    }
+    auto conflict=s.begin({4,50,id});
+    attempt.identity=s.identify(observation_envelope("OTHER"),"{}",ObservationBodyVisibility::Complete);
+    s.observe_attempt(conflict,attempt,51); attempt.identity=id; s.observe_attempt(conflict,attempt,52);
+    s.finish(conflict,ObservationOutcome::Succeeded,UpstreamErrorCategory::Unknown,53);
+    snap=s.snapshot(); row=observation_session(snap,attempt.identity.digest); CHECK(row); if (!row) return;
+    CHECK(!row->find("client_retry_count") || row->find("client_retry_count")->is_null());
+    u=snap.find("unattributed"); CHECK(u); if (!u) return; CHECK_EQ(observation_count(*u,"succeeded"),uint64_t(1));
+    row=observation_session(snap,id.digest); CHECK(row); if (!row) return; observation_conserved(*row);
+    CHECK_EQ(observation_count(*row,"started"),uint64_t(6));
+    auto slow=s.begin({5,60,id}); auto fast=s.begin({6,61,id});
+    attempt.metrics.message_count=9; attempt.fold=ObservationFold::Folded; attempt.folded_turns=37; s.observe_attempt(fast,attempt,62);
+    attempt.metrics.message_count=1; attempt.fold=ObservationFold::NotFolded; s.observe_attempt(slow,attempt,63);
+    s.finish(slow,ObservationOutcome::Succeeded,UpstreamErrorCategory::Unknown,64);
+    snap=s.snapshot(); row=observation_session(snap,id.digest); CHECK(row); if (!row) return;
+    CHECK_EQ(observation_count(*row,"message_count"),uint64_t(9));
+}
+void test_observation_store_lru_and_epochs() {
+    using namespace xctf;
+    SessionObservationStore s(0);
+    std::vector<ObservationToken> tokens; std::vector<std::string> ids;
+    for (int i=1;i<=50;++i) {
+        auto id=s.identify(observation_envelope("LRU-"+std::to_string(i)),"{}",ObservationBodyVisibility::Complete);
+        ids.push_back(id.digest); tokens.push_back(s.begin({static_cast<uint64_t>(i),i,id}));
+    }
+    const auto stable=json_stringify(s.snapshot());
+    for(int i=0;i<4;++i) CHECK_EQ(json_stringify(s.snapshot()),stable);
+    s.touch(tokens[0],-100);
+    auto id51=s.identify(observation_envelope("LRU-51"),"{}",ObservationBodyVisibility::Complete);
+    auto t51=s.begin({51,51,id51}); auto snap=s.snapshot();
+    CHECK(observation_session(snap,ids[0])); CHECK(!observation_session(snap,ids[1]));
+    auto reid=s.identify(observation_envelope("LRU-2"),"{}",ObservationBodyVisibility::Complete);
+    auto replacement=s.begin({52,500,reid}); const auto before=json_stringify(s.snapshot());
+    ObservationAttempt attempt{reid,{}, {},ObservationFold::Unknown,0};
+    s.touch(tokens[1],999); s.observe_attempt(tokens[1],attempt,999);
+    s.finish(tokens[1],ObservationOutcome::Failed,UpstreamErrorCategory::TurnLimit,999); s.abandon(tokens[1],ObservationLoss::ContextDropped);
+    CHECK_EQ(json_stringify(s.snapshot()),before);
+    snap=s.snapshot(); CHECK_EQ(observation_count(snap,"evicted_sessions"),uint64_t(2));
+    const auto* row=observation_session(snap,reid.digest); CHECK(row); if (!row) return;
+    CHECK_EQ(observation_count(*row,"started"),uint64_t(1)); CHECK_EQ(observation_count(*row,"observed_since_ms"),uint64_t(500));
+    s.reset(600); const auto reset=json_stringify(s.snapshot());
+    s.touch(replacement,700);s.observe_attempt(t51,attempt,700);s.finish(replacement,ObservationOutcome::Succeeded,UpstreamErrorCategory::Unknown,700);
+    CHECK_EQ(json_stringify(s.snapshot()),reset);
+    // 单独证明查询不续期：没有touch时淘汰第一个。
+    SessionObservationStore reads(0); std::string first;
+    for(int i=1;i<=51;++i) {
+        auto id=reads.identify(observation_envelope("read-"+std::to_string(i)),"{}",ObservationBodyVisibility::Complete);
+        if(i==1) first=id.digest;
+        auto token=reads.begin({static_cast<uint64_t>(i),i,id});
+        reads.finish(token,ObservationOutcome::Succeeded,UpstreamErrorCategory::Unknown,i);
+        (void)reads.snapshot();
+    }
+    CHECK(!observation_session(reads.snapshot(),first));
+}
+void test_observation_store_loss_privacy_and_faults() {
+    using namespace xctf;
+    SessionObservationStore s(0);auto e=observation_envelope();
+    auto id=s.identify(e,"{}",ObservationBodyVisibility::Complete);
+    auto t=s.begin({1,1,id}); auto pending=json_stringify(s.snapshot());
+    for(int i=0;i<4;++i) CHECK_EQ(json_stringify(s.snapshot()),pending);
+    g_fail_new=true; s.abandon(t,ObservationLoss::ContextDropped); s.abandon(t,ObservationLoss::ContextDropped); g_fail_new=false;
+    auto snap=s.snapshot(); const auto* row=observation_session(snap,id.digest);CHECK(row);if(!row)return;
+    CHECK_EQ(observation_count(*row,"in_flight"),uint64_t(0));CHECK_EQ(observation_count(*row,"terminal_unknown"),uint64_t(1));observation_conserved(*row);
+    auto token=s.begin({2,2,id});
+    ObservationAttempt attempt{id,s.route("public","PRIVATE_CREDENTIAL","M"),measure_observation_input("claude",R"({"messages":[{"role":"user","content":"PRIVATE_CHAT"}]})"),ObservationFold::NotFolded,0};
+    const auto old=json_stringify(s.snapshot());
+    observation_test_fault=ObservationTestFault::Commit;
+    bool threw=false;try{s.observe_attempt(token,attempt,3);}catch(const std::bad_alloc&){threw=true;}
+    CHECK(threw);CHECK_EQ(json_stringify(s.snapshot()),old);
+    observation_test_fault=ObservationTestFault::Identify;
+    CHECK(s.identify(e,"{}",ObservationBodyVisibility::Complete).digest.empty());
+    observation_test_fault=ObservationTestFault::Metrics;
+    CHECK(measure_observation_input("claude",R"({"messages":[]})").incomplete);
+    s.observe_attempt(token,attempt,4);s.finish(token,ObservationOutcome::Failed,UpstreamErrorCategory::HistoryRewriteForbidden,5);
+    auto bytes=json_stringify(s.snapshot());
+    for(const char* secret:{"PRIVATE_SESSION","OPAQUE_SCOPE","PRIVATE_CREDENTIAL","PRIVATE_CHAT","RequestID","nonce","request_history"}) CHECK(bytes.find(secret)==std::string::npos);
+    for(int n=0;n<10;++n){
+        auto next=s.begin({static_cast<uint64_t>(n+3),6,id});
+        g_fail_after_n_allocs=n;try{s.observe_attempt(next,attempt,7);}catch(const std::bad_alloc&){s.abandon(next,ObservationLoss::ObservationFault);}g_fail_after_n_allocs=-1;
+        s.abandon(next,ObservationLoss::ContextDropped);
+        auto state=s.snapshot();const auto* current=observation_session(state,id.digest);CHECK(current);if(current)observation_conserved(*current);
+    }
+    observation_test_fault=ObservationTestFault::Guid;s.reset(10);
+    snap=s.snapshot();const auto* available=snap.find("available");CHECK(available&&available->is_bool()&&!available->as_bool());
+    CHECK(s.identify(e,"{}",ObservationBodyVisibility::Complete).digest.empty());
+    s.reset(11);snap=s.snapshot();available=snap.find("available");CHECK(available&&available->as_bool());
+    g_fail_new=true;s.reset(12);g_fail_new=false;
+}
+
+void test_error_semantic_priority_and_records() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);
+    struct Sample { const char* text; bool turn; const char* category; const char* label; };
+    const Sample samples[] = {
+        {u8"当前会话模型已回复 105 轮，达到上限", true, "turn_limit", ""},
+        {"Conversation turn limit has been reached", true, "turn_limit", ""},
+        {"maximum turns exceeded", true, "turn_limit", ""},
+        {"session_turn_limit_exceeded", false, "ambiguous_turn_limit_code", u8"错误码含义不明，仅记录"},
+        {"TURN_LIMIT_EXCEEDED: bad parameter", false, "ambiguous_turn_limit_code", u8"错误码含义不明，仅记录"},
+        {u8"session_turn_limit_exceeded: 禁止历史回退", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {u8"当前会话模型已回复 100 轮，达到上限；禁止滑窗", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {"conversation history rewriting is not allowed; turn limit exceeded", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {u8"不允许对话历史截断", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {u8"会话轮数未达到上限", false, "other", ""},
+        {"conversation turn limit has not reached maximum", false, "other", ""},
+        {"turn limit", false, "other", ""},
+        {"reply limit", false, "other", ""},
+        {u8"本轮令牌超过上限", false, "other", ""},
+        {"daily request limit exceeded", false, "other", ""},
+        {"Session token limit exceeded on turn 3", false, "other", ""},
+        {"Session turn limit not yet reached", false, "other", ""},
+        {"Function return limit exceeded", false, "other", ""},
+        {"Session rate limit reached during turn 4", false, "other", ""},
+        {"session_turn_limit_exceeded: Session token limit exceeded on turn 3", false, "ambiguous_turn_limit_code", u8"错误码含义不明，仅记录"},
+        {"session_turn_limit_exceeded: Session turn limit not yet reached", false, "ambiguous_turn_limit_code", u8"错误码含义不明，仅记录"},
+        {u8R"({"error":{"message":"禁止历史改写","code":null}})", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {u8R"({"error":{"message":"禁止历史改写","code":400}})", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {u8R"({"error":{"message":"当前会话模型已回复 100 轮，达到上限","code":400}})", true, "turn_limit", ""},
+        {R"({"message":"Session turn limit reached","code":null})", true, "turn_limit", ""},
+        {R"({"error":{"code":"session_turn_limit_exceeded","message":"history rewrite is forbidden"}})", false, "history_rewrite_forbidden", u8"禁止历史改写，仅记录"},
+        {R"({"message":"bad parameter","data":{"message":"turn limit exceeded"}})", false, "other", ""},
+        {R"({"message":"conversation turn limit exceeded"})", true, "turn_limit", ""},
+        {R"({"message":"turn limit exceeded","message":"bad parameter"})", false, "unknown", ""},
+        {"Example: turn limit exceeded", false, "other", ""},
+        {"The error is not a turn limit exceeded error", false, "other", ""},
+    };
+    for (const auto& s : samples) {
+        CHECK_EQ(is_turn_limit_error_text(s.text), s.turn);
+        CHECK_EQ(std::string(error_category_name(classify_upstream_error(s.text))), std::string(s.category));
+        TerminalRequestEvidence ev;
+        ev.outcome = "failed"; ev.status_code = 400; ev.entry_path = "/v1/messages";
+        ev.source_format = "claude"; ev.error_message = s.text; ev.after_auth_count = 1;
+        ev.auth_id = "claude:apikey:test"; ev.provider_type = "claude";
+        ev.provider_key = "site"; ev.resolved_model = "M"; ev.directory_epoch_matches = true;
+        ev.observed_turns = 105; ev.entry_trigger_turns = 97;
+        std::string label, reason;
+        const auto d = evaluate_terminal_auto_enroll(ev, label, reason);
+        if (s.turn) CHECK(d == AutoEnrollDecision::AutoEnroll);
+        else if (*s.label) { CHECK(d == AutoEnrollDecision::RecordOnly); CHECK_EQ(label, std::string(s.label)); }
+        else CHECK(d == AutoEnrollDecision::RecordSuspected);
+        ev.outcome = "canceled";
+        CHECK(evaluate_terminal_auto_enroll(ev, label, reason) == AutoEnrollDecision::Ignore);
+    }
+    const std::string providers = R"(claude-api-key:
+  - api-key: synthetic-observation
+    base-url: https://classification.test
+    models: [{name: M}]
+)";
+    // 区分总轮数及每轮配额；同一文案带不带共用码均经过真实收录路径。
+    for (const auto& sample : std::vector<std::pair<const char*,bool>>{
+            {"The session limit of 100 turns has been reached.",true},
+            {"Session turn limit exceeded, no further messages allowed.",true},
+            {"The conversation has reached the maximum of 100 turns.",true},
+            {"Tokens per turn limit exceeded",false},
+            {"Session tokens per-turn limit exceeded",false},
+            {"Session turn limit has not yet been reached",false}}) {
+        for (bool coded : {false,true}) {
+            std::string text = sample.first;
+            if (coded) text = "session_turn_limit_exceeded: " + text;
+            const auto category = sample.second ? UpstreamErrorCategory::TurnLimit :
+                (coded ? UpstreamErrorCategory::AmbiguousTurnLimitCode : UpstreamErrorCategory::Other);
+            CHECK(classify_upstream_error(text)==category);
+            TerminalRequestEvidence ev;
+            ev.entry_path="/v1/messages";ev.source_format="claude";ev.outcome="failed";ev.status_code=400;
+            ev.error_message=text;ev.after_auth_count=1;ev.provider_type="claude";ev.auth_id="claude:apikey:synthetic";
+            ev.provider_key="site";ev.resolved_model="M";ev.directory_epoch_matches=true;
+            std::string label,reason;
+            const auto decision=evaluate_terminal_auto_enroll(ev,label,reason);
+            CHECK(decision==(sample.second ? AutoEnrollDecision::AutoEnroll :
+                (coded ? AutoEnrollDecision::RecordOnly : AutoEnrollDecision::Ignore)));
+            ZeroConfigFixture fixture(providers,{},false,false,97,60);
+            fixture.request("quota-check","M","M");
+            auto event=JsonValue::make_object();event.set("RequestID",JsonValue::make_string("quota-check"));
+            event.set("StatusCode",JsonValue::make_int(400));event.set("Outcome",JsonValue::make_string("failed"));
+            event.set("Error",JsonValue::make_string(text));(void)observation_rpc(*fixture.core,"request.complete",event);
+            const auto panel=management_call(*fixture.core,"GET","/state").body;
+            const auto* rules=panel.find("rules");CHECK(rules&&rules->is_array()&&rules->as_array().size()==(sample.second?1u:0u));
+            if(sample.second&&rules&&rules->is_array()&&!rules->as_array().empty()) {
+                const auto* enabled=rules->as_array().front().find("enabled");CHECK(enabled&&enabled->as_bool());
+            }
+        }
+    }
+    ZeroConfigFixture f(providers, {}, false, false, 97, 60);
+    const auto complete = [&](const std::string& id, const std::string& text) {
+        f.request(id, "M", "M");
+        JsonValue event = JsonValue::make_object();
+        event.set("RequestID", JsonValue::make_string(id));
+        event.set("Outcome", JsonValue::make_string("failed"));
+        event.set("StatusCode", JsonValue::make_int(400));
+        event.set("Error", JsonValue::make_string(text));
+        std::string out; CHECK_EQ(f.core->handle_call("request.complete", json_stringify(event), out), 0);
+    };
+    const auto rules = [&]() { return json_stringify(*management_call(*f.core, "GET", "/state").body.find("rules")); };
+    const std::string no_rules = rules();
+    complete("rewrite", u8"session_turn_limit_exceeded 禁止历史改写 SECRET_CHAT_ID_AND_KEY");
+    CHECK_EQ(rules(), no_rules);
+    complete("ambiguous", "session_turn_limit_exceeded SECRET_CHAT_ID_AND_KEY");
+    CHECK_EQ(rules(), no_rules);
+    auto panel = management_call(*f.core, "GET", "/state").body;
+    const auto* records = panel.find("records"); CHECK(records && records->is_array());
+    if (!records || !records->is_array()) return;
+    CHECK_EQ(records->as_array().size(), size_t(2));
+    for (const auto& r : records->as_array()) {
+        const auto* category = r.find("error_category"); CHECK(category && category->is_string());
+        if (category && category->is_string())
+            CHECK(category->as_string() == "history_rewrite_forbidden" || category->as_string() == "ambiguous_turn_limit_code");
+    }
+    CHECK(json_stringify(panel).find("SECRET_CHAT_ID_AND_KEY") == std::string::npos);
+    int negative = 0;
+    for (const auto* text : {"Session token limit exceeded on turn 3", "Session turn limit not yet reached", "Function return limit exceeded"}) {
+        for (const auto* prefix : {"", "session_turn_limit_exceeded: "}) {
+            complete("negative-" + std::to_string(++negative), std::string(prefix) + text);
+            CHECK_EQ(rules(), no_rules);
+        }
+    }
+    complete("true-limit", u8"当前会话模型已回复 105 轮，达到上限");
+    panel = management_call(*f.core, "GET", "/state").body;
+    CHECK_EQ(panel.find("rules")->as_array().size(), size_t(1));
+    const std::string enrolled = rules();
+    complete("rewrite-existing", u8"禁止历史回退，当前会话模型已回复 105 轮，达到上限");
+    CHECK_EQ(rules(), enrolled);
+    JsonValue update = JsonValue::make_object(), rule = panel.find("rules")->as_array().front();
+    rule.set("enabled", JsonValue::make_bool(false));
+    update.set("ui_revision", *management_call(*f.core, "GET", "/state").body.find("ui_revision"));
+    update.set("rule", rule); CHECK_EQ(management_call(*f.core, "PUT", "/rules", &update).status, 200);
+    const auto disabled = rules();
+    complete("disabled-true", u8"当前会话模型已回复 105 轮，达到上限");
+    CHECK_EQ(rules(), disabled);
+    complete("disabled-rewrite", u8"禁止历史改写");
+    CHECK_EQ(rules(), disabled);
+
+    PersistedState old;
+    TriggerRecord record; record.kind = "auto_enrolled"; record.status_label = u8"已自动收录并开启折叠";
+    record.detail = u8"session_turn_limit_exceeded 禁止历史回退 SECRET_CHAT_ID_AND_KEY";
+    record.count = 7; old.records.push_back(record);
+    std::string serialized = serialize_persisted_state(old);
+    CHECK(serialized.find("SECRET_CHAT_ID_AND_KEY") == std::string::npos);
+    JsonValue legacy; CHECK(json_parse(serialized, legacy));
+    auto* recs = legacy.find("records"); CHECK(recs && recs->is_array() && recs->as_array().size() == 1);
+    if (!recs || !recs->is_array() || recs->as_array().empty()) return;
+    recs->as_array()[0].set("error_category", JsonValue::make_string("invalid-category"));
+    recs->as_array()[0].set("detail", JsonValue::make_string("SECRET_CHAT_ID_AND_KEY"));
+    PersistedState restored; bool unsupported = false;
+    CHECK(deserialize_persisted_state(json_stringify(legacy), restored, unsupported));
+    CHECK_EQ(restored.records.size(), size_t(1));
+    CHECK(serialize_persisted_state(restored).find("SECRET_CHAT_ID_AND_KEY") == std::string::npos);
+    CHECK_EQ(restored.records[0].count, uint64_t(7));
+    // 缺分类字段的旧文件可用原详情一次迁移；规则、次数和历史动作不变。
+    auto& fields = recs->as_array()[0].as_object();
+    fields.erase(std::remove_if(fields.begin(), fields.end(), [](const auto& kv) { return kv.first == "error_category"; }), fields.end());
+    recs->as_array()[0].set("detail", JsonValue::make_string(u8R"({"error":{"message":"禁止历史回退 SECRET_CHAT_ID_AND_KEY","code":null}})"));
+    recs->as_array()[0].set("provider_key",JsonValue::make_string("site"));
+    recs->as_array()[0].set("model",JsonValue::make_string("M"));
+    recs->as_array()[0].set("entry_path",JsonValue::make_string("/v1/messages"));
+    recs->as_array()[0].set("stable_key",JsonValue::make_string("site|M|/v1/messages|auto_enrolled"));
+    CHECK(deserialize_persisted_state(json_stringify(legacy), restored, unsupported));
+    CHECK_EQ(restored.records[0].kind, std::string("auto_enrolled"));
+    CHECK_EQ(restored.records[0].status_label, std::string(u8"历史记录：禁止历史改写；现有规则未变更"));
+    CHECK_EQ(restored.records[0].count, uint64_t(7));
+    CHECK(serialize_persisted_state(restored).find("SECRET_CHAT_ID_AND_KEY") == std::string::npos);
+    recs->as_array()[0].set("detail",JsonValue::make_string(R"({"error":{"code":400,"message":"Session turn limit reached"}})"));
+    CHECK(deserialize_persisted_state(json_stringify(legacy), restored, unsupported));
+    CHECK(restored.records[0].error_category==UpstreamErrorCategory::TurnLimit);
+    TriggerRecord duplicate=restored.records[0];duplicate.stable_key="site|M|/v1/messages|auto_enrolled|turn_limit";
+    append_trigger_record(restored.records,duplicate);
+    CHECK_EQ(restored.records.size(),size_t(1));CHECK_EQ(restored.records.front().count,uint64_t(8));
+}
+
 void test_auto_enroll_positive_paths_and_thresholds() {
     using namespace xctf;
     // 1. Positive entry paths
@@ -9108,7 +9794,7 @@ void test_auto_enroll_positive_paths_and_thresholds() {
 
     // 2. Turn limit error text matching
     CHECK(is_turn_limit_error_text(u8"当前会话模型已回复 105 轮，达到上限"));
-    CHECK(is_turn_limit_error_text("session_turn_limit_exceeded"));
+    CHECK(!is_turn_limit_error_text("session_turn_limit_exceeded"));
     CHECK(!is_turn_limit_error_text("invalid_request_error: bad parameter"));
 
     // 3. Positive auto-enroll for all 7 closed static families & pre-first-chunk stream 400
@@ -10114,6 +10800,16 @@ int main(int argc, char* argv[]) {
         TEST_CASE(test_turn_scan_parity_and_fallback),
         TEST_CASE(test_request_probe_decode_and_tree_counters),
         TEST_CASE(test_hot_refresh_verdict_and_alias_remap_gate),
+        TEST_CASE(test_session_observation_rpc_terminals),
+        TEST_CASE(test_session_observation_rpc_isolation_and_retries),
+        TEST_CASE(test_session_observation_rpc_lru_reload_and_context_drop),
+        TEST_CASE(test_session_observation_rpc_fail_open),
+        TEST_CASE(test_session_observation_management_memory_only),
+        TEST_CASE(test_observation_identity_and_metrics),
+        TEST_CASE(test_observation_store_terminals_and_routes),
+        TEST_CASE(test_observation_store_lru_and_epochs),
+        TEST_CASE(test_observation_store_loss_privacy_and_faults),
+        TEST_CASE(test_error_semantic_priority_and_records),
         TEST_CASE(test_auto_enroll_positive_paths_and_thresholds),
         TEST_CASE(test_auto_enroll_exclusions_and_races),
         TEST_CASE(test_startup_drift_browser_epoch_and_hot_race),

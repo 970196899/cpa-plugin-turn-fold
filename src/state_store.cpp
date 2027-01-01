@@ -13,6 +13,7 @@
 #include <objbase.h>
 
 #include "json.hpp"
+#include "management.hpp"
 #include "sha256.hpp"
 
 namespace xctf {
@@ -227,8 +228,9 @@ JsonValue trigger_record_to_json(const TriggerRecord& rec) {
     obj.set("model", JsonValue::make_string(rec.model));
     obj.set("entry_path", JsonValue::make_string(rec.entry_path));
     obj.set("kind", JsonValue::make_string(rec.kind));
-    obj.set("status_label", JsonValue::make_string(rec.status_label));
-    obj.set("detail", JsonValue::make_string(rec.detail));
+    obj.set("status_label", JsonValue::make_string(std::string(trigger_record_status_label(rec))));
+    obj.set("error_category", JsonValue::make_string(std::string(error_category_name(rec.error_category))));
+    obj.set("detail", JsonValue::make_string(std::string(safe_error_detail(rec.error_category))));
     obj.set("created_at_ms", JsonValue::make_int(rec.created_at_ms));
     obj.set("count", JsonValue::make_uint(rec.count));
     obj.set("entry_seq", JsonValue::make_uint(rec.entry_seq));
@@ -255,6 +257,15 @@ bool parse_trigger_record(const JsonValue& v, TriggerRecord& out) {
     if (v.find("count") && !parse_u64_field(v.find("count"), rec.count)) return false;
     if (v.find("entry_seq") && !parse_u64_field(v.find("entry_seq"), rec.entry_seq)) return false;
     if (v.find("completed_seq") && !parse_u64_field(v.find("completed_seq"), rec.completed_seq)) return false;
+    if (const auto* category = v.find("error_category")) {
+        rec.error_category = category->is_string() ? parse_error_category(category->as_string()) : UpstreamErrorCategory::Unknown;
+    } else {
+        rec.error_category = classify_upstream_error(rec.detail);
+        const auto legacy_key = rec.provider_key + "|" + rec.model + "|" + rec.entry_path + "|" + rec.kind;
+        if (rec.stable_key == legacy_key) rec.stable_key += "|" + std::string(error_category_name(rec.error_category));
+    }
+    rec.detail = safe_error_detail(rec.error_category);
+    rec.status_label = trigger_record_status_label(rec);
     out = std::move(rec);
     return true;
 }

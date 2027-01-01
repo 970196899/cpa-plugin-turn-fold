@@ -33,6 +33,7 @@ $CoreSources = @(
     "src\state_store.cpp",
     "src\folder.cpp",
     "src\management.cpp",
+    "src\session_observation.cpp",
     "src\plugin_core.cpp"
 ) | ForEach-Object { '"{0}"' -f (Join-Path $Root $_) }
 

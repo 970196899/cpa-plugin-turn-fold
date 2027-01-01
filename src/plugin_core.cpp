@@ -19,6 +19,8 @@ namespace xctf {
 #ifdef XCTF_TESTING
 void test_gpt_before_commit();
 void test_gpt_after_lifecycle_advance();
+void test_observation_construct();
+void test_observation_publish();
 #endif
 
 namespace {
@@ -67,6 +69,26 @@ std::string make_error_envelope(std::string_view code, std::string_view message)
     return json_stringify(env);
 }
 
+int64_t observation_now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+template<class Fn> struct OnObservationExit {
+    Fn& publish;
+    ~OnObservationExit() noexcept { publish(); }
+};
+
+bool ordinary_generation(const JsonValue& request) {
+    const auto* metadata = request.find("Metadata");
+    const auto* source = request.find("SourceFormat");
+    if (!metadata || !metadata->is_object() || !source || !source->is_string()) return false;
+    const auto* origin = metadata->find("source");
+    if (origin && origin->is_string() && origin->as_string() == "plugin_host_model_callback") return false;
+    const auto* path = metadata->find("request_path");
+    return path && path->is_string() && is_positive_auto_enroll_entry(path->as_string(), source->as_string());
+}
+
 int64_t default_clock_seconds() {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::seconds>(now).count();
@@ -92,12 +114,18 @@ PluginCore::PluginCore(HostCallFn host_call, ClockFn clock_fn, LocalHttpGetFn ht
             return LocalHttpResult{};
         };
     }
+    try {
+#ifdef XCTF_TESTING
+        test_observation_construct();
+#endif
+        observation_ = std::make_unique<SessionObservationStore>(observation_now_ms());
+    } catch (...) { /* 观测不可用不影响原插件初始化。 */ }
     config_client_ = std::make_unique<HostConfigClient>(std::move(http_request));
     if (boot_) config_client_->inherit_identity_lock(boot_->previous_identity_lock, boot_->save_identity_lock, boot_->read_identity_lock);
     config_client_->set_invalidated([this] {
         std::lock_guard<std::mutex> lock(mu_);
         active_snapshot_.reset();
-        route_contexts_.clear();
+        clear_routes_locked();
         auto_auth_ids_.clear();
         ++cache_gen_;
         auto_refresh_dirty_ = false;
@@ -133,12 +161,45 @@ RequestConfigSnapshot PluginCore::snapshot_request_config() const {
     return req_config_;
 }
 
+void PluginCore::clear_routes_locked() noexcept {
+    if (observation_) for (auto& entry : route_contexts_)
+        observation_->abandon(entry.second.observation, ObservationLoss::ContextDropped);
+    route_contexts_.clear();
+}
+
+void PluginCore::reset_observation_locked() noexcept {
+    accept_observations_ = false;
+    for (auto& entry : route_contexts_) entry.second.observing = false;
+    if (!observation_) return;
+    try {
+        std::unique_lock<std::shared_mutex> lock(observation_identity_mu_);
+        observation_->reset(observation_now_ms());
+    } catch (...) { observation_->mark_incomplete(); }
+}
+
+ObservationRoute PluginCore::observation_route_locked(const std::string& auth_id, std::string_view model) const {
+    if (model.empty() || !catalog_ready_) return {};
+    if (zero_config_mode_ && (observation_catalog_lifecycle_ != lifecycle_sequence_ || !ready_auth_ids_.count(auth_id))) return {};
+    const auto owners = catalog_.by_auth_id.find(auth_id);
+    if (owners == catalog_.by_auth_id.end() || owners->second.size() != 1 || owners->second.front() >= catalog_.providers.size()) return {};
+    const auto& provider = catalog_.providers[owners->second.front()];
+    if (provider.ambiguous) return {};
+    const ProviderCredential* unique = nullptr;
+    for (const auto& credential : provider.credentials) if (credential.auth_id == auth_id) {
+        if (unique) return {};
+        unique = &credential;
+    }
+    if (!unique) return {};
+    return observation_->route(public_provider_key(provider.provider_key), unique->identity_digest, model);
+}
+
 void PluginCore::shutdown() {
     std::shared_ptr<HttpCancelState> cancel_to_stop;
     std::thread thread_to_join;
     {
         std::lock_guard<std::mutex> lk(mu_);
         shutdown_requested_ = true;
+        reset_observation_locked();
         ++cache_gen_;
         auth_host_cache_.clear();
         auto_auth_ids_.clear();
@@ -158,7 +219,7 @@ void PluginCore::shutdown() {
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
-        route_contexts_.clear();
+        clear_routes_locked();
         active_snapshot_.reset();
     }
     refresh_cv_.notify_all();
@@ -385,7 +446,7 @@ void PluginCore::run_one_refresh(uint64_t observed_gen,
 void PluginCore::require_restart_locked() {
     restart_required_ = true;
     active_snapshot_.reset();
-    route_contexts_.clear();
+    clear_routes_locked();
     if (boot_ && boot_->save_process_marker && !boot_->save_process_marker("restart")) process_marker_ok_ = false;
 }
 
@@ -522,7 +583,7 @@ void PluginCore::run_rules_refresh(uint64_t observed_gen, RefreshConfig refresh_
             next_refresh_at_ = now + refresh_cfg.refresh_interval_seconds;
         } else {
             active_snapshot_.reset();
-            route_contexts_.clear();
+            clear_routes_locked();
             if (legacy_refreshed) {
                 has_succeeded_once_ = true;
                 startup_fail_count_ = 0;
@@ -604,13 +665,14 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
         if (local) operation.lock();
         std::lock_guard<std::mutex> lock(mu_);
         callback_generation = ++lifecycle_sequence_;
+        reset_observation_locked();
         ++catalog_epoch_;
         if (!local) {
             ++cache_gen_;
             lifecycle_valid_ = false;
             catalog_ready_ = false;
             active_snapshot_.reset();
-            route_contexts_.clear();
+            clear_routes_locked();
             auto_auth_ids_.clear();
             auto_refresh_dirty_ = false;
             entry_cancel = active_cancel_;
@@ -693,6 +755,7 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
                 entry.second.gpt_compat_applied = false;
             }
             req_config_ = std::move(new_req_cfg);
+            accept_observations_ = true;
             if (boot_->is_non_file_mode) {
                 pause_local_catalog_locked(u8"当前 CPA 运行在非文件配置模式（" + boot_->non_file_mode_reason +
                     u8"），破除百限不支持该模式，已暂停折叠", false);
@@ -741,7 +804,8 @@ int PluginCore::handle_register_or_reconfigure(std::string_view request,
         }
         req_config_ = std::move(new_req_cfg);
         refresh_config_ = std::move(new_ref_cfg);
-        route_contexts_.clear();
+        clear_routes_locked();
+        accept_observations_ = !shutdown_requested_;
         active_snapshot_.reset();
         ++cache_gen_;
         auth_host_cache_.clear();
@@ -808,11 +872,14 @@ int PluginCore::handle_intercept_before(std::string_view request, std::string& r
         }
         const bool ws_hdr = has_ws_upgrade_headers(req.find("Headers"), meta);
         std::lock_guard<std::mutex> lk(mu_);
-        if (route_contexts_.size() >= 4096) {
+        const auto existing = route_contexts_.find(id->as_string());
+        const bool repeated = existing != route_contexts_.end();
+        if (!repeated && route_contexts_.size() >= 4096) {
             auto oldest = route_contexts_.begin();
             for (auto it = route_contexts_.begin(); it != route_contexts_.end(); ++it) {
                 if (it->second.entry_seq < oldest->second.entry_seq) oldest = it;
             }
+            if (observation_) observation_->abandon(oldest->second.observation, ObservationLoss::ContextDropped);
             route_contexts_.erase(oldest);
         }
         RouteContext ctx;
@@ -829,7 +896,27 @@ int PluginCore::handle_intercept_before(std::string_view request, std::string& r
                                             (!boot_ || !boot_->is_non_file_mode);
         ctx.entry_path = std::move(entry_path);
         ctx.has_ws_upgrade_header = ws_hdr;
-        route_contexts_[id->as_string()] = std::move(ctx);
+        if (repeated) {
+            ctx.observation = std::move(existing->second.observation);
+            ctx.observing = existing->second.observing;
+        }
+        auto& stored = route_contexts_[id->as_string()];
+        stored = std::move(ctx);
+        if (!repeated && observation_ && accept_observations_ && !ws_hdr && ordinary_generation(req)) {
+            try {
+                // before 不提供完整正文，不能把尚未看到的子代理误认为主会话。
+                stored.observation = observation_->begin({stored.entry_seq, observation_now_ms(),
+                    {ObservationIdentityState::PendingEvidence, {}, false}});
+                stored.observing = true;
+            } catch (...) { observation_->mark_incomplete(); }
+        }
+    } else if (ordinary_generation(req)) {
+        try {
+            if (!has_ws_upgrade_headers(req.find("Headers"), req.find("Metadata"))) {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (observation_ && accept_observations_) observation_->mark_uncorrelated();
+            }
+        } catch (...) { /* 缺少关联信息不能影响正常请求。 */ }
     }
     response_envelope = make_ok_empty_envelope();
     return 0;
@@ -854,6 +941,7 @@ int PluginCore::handle_intercept_stream_chunk(std::string_view request, std::str
         std::unique_lock<std::mutex> lk(mu_);
         auto it = route_contexts_.find(request_id);
         if (it != route_contexts_.end()) {
+            if (it->second.observing) observation_->touch(it->second.observation, observation_now_ms());
             if (indexed && chunk_index >= 0) it->second.has_emitted_stream_chunk = true;
             // Schema 7 只在流头回传实际请求。锁外计算摘要，回锁后核对仍是同一次尝试。
             if (indexed && chunk_index == -1 && !it->second.gpt_request_digest.empty()) {
@@ -909,6 +997,7 @@ int PluginCore::handle_response_intercept_after(std::string_view request,
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = route_contexts_.find(request_id);
         if (it != route_contexts_.end()) {
+            if (it->second.observing) observation_->touch(it->second.observation, observation_now_ms());
             aliases = it->second.gpt_tool_aliases;
             if (!it->second.gpt_compat_applied) required_digest = it->second.gpt_request_digest;
         }
@@ -1091,10 +1180,12 @@ void PluginCore::apply_auto_enroll_or_record(const TerminalRequestEvidence& ev,
     rec.entry_path = ev.entry_path;
     rec.kind = do_enroll ? "auto_enrolled" : (decision == AutoEnrollDecision::RecordSuspected ? "suspected" : "recorded_only");
     rec.status_label = status_label;
-    rec.detail = ev.error_message;
+    rec.error_category = classify_upstream_error(ev.error_message);
+    rec.detail = safe_error_detail(rec.error_category);
     rec.created_at_ms = completed_wall_ns > 0 ? (completed_wall_ns / 1000000LL) : (now_seconds_nothrow() * 1000LL);
     rec.entry_seq = entry_seq;
-    rec.stable_key = ev.provider_key + "|" + rec.model + "|" + ev.entry_path + "|" + rec.kind;
+    rec.stable_key = ev.provider_key + "|" + rec.model + "|" + ev.entry_path + "|" + rec.kind +
+                     "|" + std::string(error_category_name(rec.error_category));
     append_trigger_record(next.records, std::move(rec));
     next.entry_seq_high_water = std::max(next.entry_seq_high_water, entry_seq);
 
@@ -1173,6 +1264,12 @@ int PluginCore::handle_request_complete(std::string_view request, std::string& r
     if (json_parse(request, req) && req.is_object()) {
         std::string request_id;
         if (const auto* id = req.find("RequestID"); id && id->is_string()) request_id = id->as_string();
+        const auto* outcome = req.find("Outcome");
+        const auto* detail = req.find("Error");
+        if (!detail || !detail->is_string()) detail = req.find("ErrorMessage");
+        const auto terminal = outcome && outcome->is_string() ? parse_observation_outcome(outcome->as_string()) : ObservationOutcome::Unknown;
+        const auto category = (terminal == ObservationOutcome::Failed || terminal == ObservationOutcome::Rejected) && detail && detail->is_string()
+            ? classify_upstream_error(detail->as_string()) : UpstreamErrorCategory::Unknown;
         RouteContext ctx;
         bool had_ctx = false;
         uint64_t cur_epoch = 0;
@@ -1183,6 +1280,7 @@ int PluginCore::handle_request_complete(std::string_view request, std::string& r
             if (it != route_contexts_.end()) {
                 ctx = std::move(it->second);
                 route_contexts_.erase(it);
+                if (ctx.observing) observation_->finish(ctx.observation, terminal, category, observation_now_ms());
                 had_ctx = true;
             }
         }
@@ -1272,6 +1370,47 @@ int PluginCore::handle_intercept_after(std::string_view request,
         }
     }
 
+    std::string raw_body;
+    bool observe = false, decoded = false;
+    ObservationAttempt observed;
+    uint64_t observed_lifecycle = 0;
+    // 所有提前返回均先确定原响应；锁外只使用当前回调的输入，回锁后复核代次和尝试序号。
+    const auto publish_observation = [&]() noexcept {
+        if (!observe) return;
+        try {
+            if (!decoded) {
+                const auto* body = req_json.find("Body");
+                decoded = body && body->is_string() && base64_decode(body->as_string(), raw_body);
+            }
+            if (decoded) {
+                JsonValue identity_fields;
+                ScopedJsonZero clear(identity_fields);
+                observed.metrics = scan_observation_input(source_format, raw_body, identity_fields);
+                std::shared_lock<std::shared_mutex> read(observation_identity_mu_);
+                observed.identity = observation_->identify_fields(req_json, identity_fields);
+            } else observed.identity.incomplete = true;
+            if (observed.metrics.incomplete && observed.fold != ObservationFold::Folded) observed.fold = ObservationFold::Unknown;
+#ifdef XCTF_TESTING
+            test_observation_publish();
+#endif
+            std::lock_guard<std::mutex> lock(mu_);
+            const auto it = route_contexts_.find(request_id);
+            if (it == route_contexts_.end() || !it->second.observing || it->second.entry_seq != probe_entry_seq ||
+                it->second.after_auth_count != auth_attempt || observed_lifecycle != lifecycle_sequence_) return;
+            observation_->observe_attempt(it->second.observation, observed, observation_now_ms());
+        } catch (...) {
+            try {
+                std::lock_guard<std::mutex> lock(mu_);
+                const auto it = route_contexts_.find(request_id);
+                if (it != route_contexts_.end() && it->second.observing && it->second.entry_seq == probe_entry_seq &&
+                    it->second.after_auth_count == auth_attempt && observed_lifecycle == lifecycle_sequence_) {
+                    observation_->abandon(it->second.observation, ObservationLoss::ObservationFault);
+                    it->second.observing = false;
+                }
+            } catch (...) { /* 不得影响已确定的请求响应。 */ }
+        }
+    };
+    OnObservationExit<decltype(publish_observation)> publish{publish_observation};
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (shutdown_requested_) {
@@ -1292,6 +1431,16 @@ int PluginCore::handle_intercept_after(std::string_view request,
                 probe_entry_seq = rc.entry_seq;
                 probe_trigger_turns = rc.entry_trigger_turns;
                 auth_attempt = ++rc.after_auth_count;
+                if (rc.observing && accept_observations_) {
+                    observe = true;
+                    observed_lifecycle = lifecycle_sequence_;
+                    observed.fold = ObservationFold::NotFolded;
+                    try {
+                        if (model_value && model_value->is_string() && source_format == rc.source_format &&
+                            requested_value && requested_value->is_string() && requested_value->as_string() == rc.requested_model)
+                            observed.route = observation_route_locked(auth_id, model_value->as_string());
+                    } catch (...) { observation_->mark_incomplete(); }
+                }
                 std::string cur_model = (model_value && model_value->is_string()) ? model_value->as_string() : std::string();
                 if (rc.after_auth_count > 1) {
                     if (rc.auth_id != auth_id || rc.actual_model != cur_model) {
@@ -1417,7 +1566,6 @@ int PluginCore::handle_intercept_after(std::string_view request,
         return passthrough();
     }
 
-    std::string raw_body;
 #ifdef XCTF_TESTING
     ++test_body_probe.decodes;
 #endif
@@ -1426,6 +1574,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
             emit_log_nothrow(callback_id, "warn", "failed to base64-decode request Body; passing through", auth_index, source_format);
         return passthrough();
     }
+    decoded = true;
     const auto scanned = scan_request_turns(source_format, raw_body, matched ? cfg.trigger_turns : probe_trigger_turns);
     if (scanned.state == TurnScanState::BelowThreshold) {
         if (!matched) record_turns(scanned.turns);
@@ -1442,6 +1591,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
 
     std::string working_body = raw_body;
     bool folded = false;
+    uint64_t folded_turns = 0;
     if (matched) {
         PluginConfig fold_cfg;
         fold_cfg.target_host = cfg.target_host;
@@ -1464,6 +1614,7 @@ int PluginCore::handle_intercept_after(std::string_view request,
         if (fold_res.status == FoldStatus::Folded) {
             working_body = fold_res.body;
             folded = true;
+            folded_turns = static_cast<uint64_t>(fold_res.folded_turns);
         }
     }
 
@@ -1518,13 +1669,43 @@ int PluginCore::handle_intercept_after(std::string_view request,
                 it->second.gpt_request_digest.swap(request_digest);
                 it->second.gpt_compat_applied = true;
                 response_envelope.swap(rewritten);
+                if (folded) { observed.fold = ObservationFold::Folded; observed.folded_turns = folded_turns; }
                 return 0;
             }
         }
     }
     if (!folded) return passthrough();
     response_envelope = make_body_envelope(working_body);
+    observed.fold = ObservationFold::Folded;
+    observed.folded_turns = folded_turns;
     return 0;
+}
+
+void PluginCore::observation_response(JsonValue& body, std::string& envelope) const noexcept {
+    // 原管理响应已经完整编码；快照、附加字段或最终编码失败均可直接退回原包。
+    const auto attach = [&](JsonValue data) {
+        body.set("session_observation", std::move(data));
+        JsonValue original;
+        if (!json_parse(envelope, original)) return;
+        auto* result = original.find("result");
+        if (!result || !result->is_object()) return;
+        result->set("Body", JsonValue::make_string(base64_encode(json_stringify(body))));
+        auto encoded = json_stringify(original);
+        envelope.swap(encoded);
+    };
+    try {
+        if (observation_) {
+            JsonValue data;
+            { std::lock_guard<std::mutex> lock(mu_); data = observation_->snapshot(); }
+            attach(std::move(data));
+            return;
+        }
+    } catch (...) { /* 仅退化观测字段。 */ }
+    try {
+        auto unavailable = JsonValue::make_object();
+        unavailable.set("available", JsonValue::make_bool(false));
+        attach(std::move(unavailable));
+    } catch (...) { /* 保留原管理响应。 */ }
 }
 
 JsonValue PluginCore::panel_state() const {
@@ -1612,10 +1793,15 @@ int PluginCore::handle_management(std::string_view request, std::string& respons
         std::lock_guard<std::mutex> lk(mu_);
         is_zero_cfg = zero_config_mode_;
     }
+    if (method == "GET" && path == "/state") {
+        auto body = panel_state();
+        response(200, body);
+        observation_response(body, response_envelope);
+        return 0;
+    }
     if (is_zero_cfg) {
         return handle_zero_config_management(method, path, req, response_envelope);
     }
-    if (method == "GET" && path == "/state") return response(200, panel_state());
     if (method == "POST" && path == "/refresh") {
         if (!config_client_->enabled()) return error(503, u8"管理连接未配置或实例校验已锁定，请在 CPA 插件配置页修正");
         std::shared_ptr<HttpCancelState> cancel = std::make_shared<HttpCancelState>();
@@ -1626,7 +1812,7 @@ int PluginCore::handle_management(std::string_view request, std::string& respons
         {
             std::lock_guard<std::mutex> lock(mu_);
             active_snapshot_.reset();
-            route_contexts_.clear();
+            clear_routes_locked();
             generation = ++cache_gen_;
             old = active_cancel_;
             active_cancel_ = cancel;
@@ -1758,10 +1944,11 @@ int PluginCore::handle_call(std::string_view method,
             std::lock_guard<std::mutex> lk(mu_);
             ++cache_gen_;
             ++catalog_epoch_;
+            reset_observation_locked();
             lifecycle_valid_ = false;
             auto_refresh_dirty_ = false;
             active_snapshot_.reset();
-            route_contexts_.clear();
+            clear_routes_locked();
             auto_auth_ids_.clear();
             if (zero_config_mode_) catalog_ready_ = false;
             else if (rules_mode_) require_restart_locked();
@@ -2052,6 +2239,8 @@ bool PluginCore::publish_local_catalog(ProviderCatalog catalog, CatalogReadiness
         ready_auth_ids_ = std::move(readiness.ready_auth_ids);
         pending_auth_ids_ = std::move(readiness.pending_auth_ids);
         verified_catalog_sha256_ = std::move(sha);
+        // 只有本代核对完成后才能用于观测归组，折叠仍沿用原来的热切换策略。
+        observation_catalog_lifecycle_ = applied_local_lifecycle_;
         catalog_ready_ = true;
         needs_browser_fallback_ = false;
         if (usable) directory_message_ = pending_auth_ids_.empty() ? "" : u8"部分凭据尚未加载，其余凭据正常生效";
@@ -2239,8 +2428,9 @@ JsonValue PluginCore::zero_config_panel_state() const {
         r.set("model", JsonValue::make_string(rec.model));
         r.set("entry_path", JsonValue::make_string(rec.entry_path));
         r.set("kind", JsonValue::make_string(rec.kind));
-        r.set("status_label", JsonValue::make_string(rec.status_label));
-        r.set("detail", JsonValue::make_string(rec.detail));
+        r.set("status_label", JsonValue::make_string(std::string(trigger_record_status_label(rec))));
+        r.set("error_category", JsonValue::make_string(std::string(error_category_name(rec.error_category))));
+        r.set("detail", JsonValue::make_string(std::string(safe_error_detail(rec.error_category))));
         r.set("created_at_ms", JsonValue::make_int(rec.created_at_ms));
         r.set("count", JsonValue::make_uint(rec.count));
         recs.as_array().push_back(std::move(r));
@@ -2273,8 +2463,6 @@ int PluginCore::handle_zero_config_management(const std::string& method,
         body.set("error", JsonValue::make_string(message));
         return response(code, body);
     };
-
-    if (method == "GET" && path == "/state") return response(200, zero_config_panel_state());
 
     if (method == "POST" && path == "/refresh") {
         bool available = true;

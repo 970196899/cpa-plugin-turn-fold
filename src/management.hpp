@@ -41,6 +41,11 @@ bool is_closed_static_auth_id(std::string_view auth_id);
 
 bool is_positive_auto_enroll_entry(std::string_view entry_path, std::string_view source_format);
 bool is_turn_limit_error_text(std::string_view err_text);
+UpstreamErrorCategory classify_upstream_error(std::string_view text) noexcept;
+std::string_view error_category_name(UpstreamErrorCategory category) noexcept;
+UpstreamErrorCategory parse_error_category(std::string_view name) noexcept;
+std::string_view safe_error_detail(UpstreamErrorCategory category) noexcept;
+std::string_view trigger_record_status_label(const TriggerRecord& record) noexcept;
 bool has_ws_upgrade_headers(const JsonValue* headers, const JsonValue* metadata);
 bool parse_rfc3339_utc_ns(std::string_view ts, int64_t& out_ns);
 void append_trigger_record(std::vector<TriggerRecord>& records, TriggerRecord rec);

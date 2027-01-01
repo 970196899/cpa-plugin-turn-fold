@@ -15,6 +15,8 @@ namespace xctf {
 constexpr size_t kMaxTriggerRecords = 50;
 constexpr uint32_t kStateSchemaVersion = 1;
 
+enum class UpstreamErrorCategory { Unknown, TurnLimit, HistoryRewriteForbidden, AmbiguousTurnLimitCode, Other };
+
 struct TriggerRecord {
     std::string id;
     std::string stable_key;
@@ -26,6 +28,7 @@ struct TriggerRecord {
     std::string kind;
     std::string status_label;
     std::string detail;
+    UpstreamErrorCategory error_category = UpstreamErrorCategory::Unknown;
     int64_t created_at_ms = 0;
     uint64_t count = 1;
     uint64_t entry_seq = 0;
