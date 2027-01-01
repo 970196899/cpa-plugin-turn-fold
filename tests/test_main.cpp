@@ -7513,6 +7513,319 @@ void test_gpt_tool_mapping_failures() {
     }
 }
 
+void test_gpt_tool_mapping_deferred_references() {
+    using namespace xctf;
+    JsonValue base;
+    if (!json_parse(R"({"tools":[{"name":"Read","defer_loading":true,"input_schema":{"type":"object","properties":{"name":{"const":"Read"},"tool_name":{"const":"Read"}}}},{"name":"ToolSearch"}],"tool_choice":{"type":"tool","name":"Read"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"Read","name":"Read","input":{"name":"Read","query":"select:Read"}}]},{"role":"user","content":[]}]})", base)) { CHECK(false); return; }
+    auto wrap = [](int entry, JsonValue refs) {
+        auto block = JsonValue::make_object();
+        if (entry == 0) return refs;
+        block.set("type", JsonValue::make_string(entry == 1 ? "tool_search_tool_result" : "tool_result"));
+        if (entry == 1) {
+            auto content = JsonValue::make_object();
+            content.set("tool_references", std::move(refs));
+            block.set("content", std::move(content));
+        } else block.set("content", std::move(refs));
+        auto content = JsonValue::make_array();
+        content.as_array().push_back(std::move(block));
+        return content;
+    };
+    for (int entry : {0, 1, 2}) for (int field : {0, 1, 2}) {
+        auto refs = JsonValue::make_array(), expected_refs = refs;
+        for (const std::string name : {"Read", "Read", "GhostOnly"}) {
+            auto ref = JsonValue::make_object();
+            ref.set("type", JsonValue::make_string("tool_reference"));
+            ref.set("input", *base.find("tools"));
+            if (field != 1) ref.set("tool_name", JsonValue::make_string(name));
+            if (field != 0) ref.set("name", JsonValue::make_string(name));
+            refs.as_array().push_back(ref);
+            if (name == "Read") {
+                if (field != 1) ref.set("tool_name", JsonValue::make_string("_Read"));
+                if (field != 0) ref.set("name", JsonValue::make_string("_Read"));
+            }
+            expected_refs.as_array().push_back(std::move(ref));
+        }
+        auto input = base, expected = base;
+        input.find("messages")->as_array()[1].set("content", wrap(entry, refs));
+        expected.find("messages")->as_array()[1].set("content", wrap(entry, expected_refs));
+        expected.find("tools")->as_array()[0].set("name", JsonValue::make_string("_Read"));
+        expected.find("tools")->as_array()[1].set("name", JsonValue::make_string("_ToolSearch"));
+        expected.find("tool_choice")->set("name", JsonValue::make_string("_Read"));
+        expected.find("messages")->as_array()[0].find("content")->as_array()[0].set("name", JsonValue::make_string("_Read"));
+        const auto result = rewrite_gpt_compat_request(json_stringify(input), {}, true);
+        CHECK(result.changed && result.error.empty());
+        CHECK_EQ(result.body, json_stringify(expected));
+        CHECK(result.tool_aliases == GptToolAliases({{"_Read", "Read"}, {"_ToolSearch", "ToolSearch"}}));
+    }
+    // 两名称字段分别精确匹配，空值、空格及大小写不被规范化。
+    JsonValue input, expected;
+    if (!json_parse(R"({"tools":[{"name":"Foo"}],"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"__Foo"}]},{"role":"user","content":[{"type":"tool_reference","tool_name":"Foo","name":"_Foo"},{"type":"tool_reference","tool_name":"_Foo","name":"Foo"},{"type":"tool_reference","tool_name":"","name":"Foo"},{"type":"tool_reference","tool_name":" Foo","name":"foo"},{"type":"tool_reference","name":null}]}]})", input)) { CHECK(false); return; }
+    expected = input;
+    expected.find("tools")->as_array()[0].set("name", JsonValue::make_string("___Foo"));
+    auto& refs = expected.find("messages")->as_array()[1].find("content")->as_array();
+    refs[0].set("tool_name", JsonValue::make_string("___Foo"));
+    refs[1].set("name", JsonValue::make_string("___Foo"));
+    refs[2].set("name", JsonValue::make_string("___Foo"));
+    const auto result = rewrite_gpt_compat_request(json_stringify(input), {}, true);
+    CHECK_EQ(result.body, json_stringify(expected));
+    CHECK(result.error.empty() && result.tool_aliases == GptToolAliases({{"___Foo", "Foo"}}));
+    input.as_object().erase(input.as_object().begin()); // 无声明时只有未知引用，不建立反向表。
+    const auto raw = json_stringify(input);
+    const auto unknown = rewrite_gpt_compat_request(raw, {}, true);
+    CHECK(!unknown.changed && unknown.error.empty() && unknown.tool_aliases.empty());
+    CHECK_EQ(unknown.body, raw);
+}
+
+void test_gpt_tool_mapping_dynamic_additions() {
+    using namespace xctf;
+    JsonValue base;
+    if (!json_parse(R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"InlineRun","input":{"name":"InlineRun"}}]},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"InlineRun","tool_name":"InlineRun"}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"InlineRun","description":"InlineRun","input_schema":{"type":"object","properties":{"name":{"const":"InlineRun"},"tool_name":{"const":"InlineRun"}}}}}},{"type":"tool_addition","tool":{"type":"tool_reference","tool_name":"InlineRun","name":"GhostOnly","definition":{"name":"GhostDefinition"}}}]},{"role":"user","content":[{"type":"tool_reference","name":"InlineRun"},{"type":"text","text":"{\"name\":\"InlineRun\"}","name":"InlineRun"},{"type":"tool_result","content":"InlineRun","input":{"name":"InlineRun"}},{"type":"tool_addition","tool":{"definition":{"name":"InlineRun"}}},{"type":"tool_removal","tool":{"name":"InlineRun"}},{"type":"tool_result","content":[{"type":"tool_search_tool_result","content":{"tool_references":[{"type":"tool_reference","name":"InlineRun"}]}}]}]}],"system":[{"type":"tool_addition","tool":{"definition":{"name":"InlineRun"}}}]})", base)) { CHECK(false); return; }
+    for (int kind : {0, 1, 2}) for (int top : {0, 1, 2}) {
+        auto input = base;
+        auto& tool = *input.find("messages")->as_array()[1].find("content")->as_array()[1].find("tool");
+        if (kind == 1) tool.as_object().erase(tool.as_object().begin());
+        if (kind == 2) tool.set("type", JsonValue::make_string("custom_definition"));
+        if (top != 0) {
+            auto tools = JsonValue::make_array();
+            if (top == 2) {
+                JsonValue invalid;
+                if (!json_parse(R"([{}, {"name":""}, {"name":12}, {"name":null}])", invalid)) { CHECK(false); return; }
+                tools = std::move(invalid);
+            }
+            input.set("tools", std::move(tools));
+        }
+        auto expected = input;
+        auto& msgs = expected.find("messages")->as_array();
+        msgs[0].find("content")->as_array()[0].set("name", JsonValue::make_string("_InlineRun"));
+        auto& additions = msgs[1].find("content")->as_array();
+        additions[0].find("tool")->set("name", JsonValue::make_string("_InlineRun"));
+        additions[0].find("tool")->set("tool_name", JsonValue::make_string("_InlineRun"));
+        additions[1].find("tool")->find("definition")->set("name", JsonValue::make_string("_InlineRun"));
+        additions[2].find("tool")->set("tool_name", JsonValue::make_string("_InlineRun"));
+        msgs[2].find("content")->as_array()[0].set("name", JsonValue::make_string("_InlineRun"));
+        const auto raw = json_stringify(input);
+        const auto result = rewrite_gpt_compat_request(raw, {}, true);
+        CHECK(result.changed && result.error.empty());
+        CHECK_EQ(result.body, json_stringify(expected));
+        CHECK(result.tool_aliases == GptToolAliases({{"_InlineRun", "InlineRun"}}));
+        const auto manual = rewrite_gpt_compat_request(raw, {}, false);
+        CHECK(!manual.changed && manual.error.empty() && manual.tool_aliases.empty());
+        CHECK_EQ(manual.body, raw);
+    }
+    for (bool duplicate : {false, true}) {
+        JsonValue input;
+        const char* raw = duplicate ?
+            R"({"tools":[{"name":"Foo"},{"name":"Foo"},{"name":"_Foo"}],"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"definition":{"name":"Foo"}}},{"type":"tool_addition","tool":{"type":"tool_reference","name":"_Foo","tool_name":"Foo"}}]}]})" :
+            R"({"tools":[{"name":"Foo"}],"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"definition":{"name":"_Foo"}}},{"type":"tool_addition","tool":{"type":"tool_reference","name":"_Foo","tool_name":"Foo"}}]}]})";
+        if (!json_parse(raw, input)) { CHECK(false); return; }
+        auto expected = input;
+        auto& tools = expected.find("tools")->as_array();
+        tools[0].set("name", JsonValue::make_string("__Foo"));
+        if (duplicate) {
+            tools[1].set("name", JsonValue::make_string("__Foo"));
+            tools[2].set("name", JsonValue::make_string("___Foo"));
+        }
+        auto& blocks = expected.find("messages")->as_array()[0].find("content")->as_array();
+        blocks[0].find("tool")->find("definition")->set("name", JsonValue::make_string(duplicate ? "__Foo" : "___Foo"));
+        blocks[1].find("tool")->set("name", JsonValue::make_string("___Foo"));
+        blocks[1].find("tool")->set("tool_name", JsonValue::make_string("__Foo"));
+        const auto result = rewrite_gpt_compat_request(raw, {}, true);
+        CHECK_EQ(result.body, json_stringify(expected));
+        CHECK(result.error.empty() && result.tool_aliases == GptToolAliases({{"__Foo", "Foo"}, {"___Foo", "_Foo"}}));
+    }
+    // 有声明作为观察点，排除结构不能偷偷建表或改正文。
+    JsonValue negative;
+    if (!json_parse(R"({"tools":[{"name":"ToolSearch"}],"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"Ghost","definition":{"name":"Ghost"}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":[]}},{"type":"tool_addition","tool":{"definition":{"name":""}}},{"type":"tool_addition","tool":{"definition":{"name":12}}},{"type":"tool_addition","tool":[]},{"type":"tool_addition","tool":{"type":"tool_reference","name":"tool_search","tool_name":"cpa_tool_search"}},{"type":"tool_removal","tool":{"definition":{"name":"Removed"}}}]},{"role":"developer","content":[{"type":"tool_addition","tool":{"definition":{"name":"DeveloperOnly"}}}]},{"role":"user","content":[{"type":"tool_addition","tool":{"definition":{"name":"UserOnly"}}},{"type":"tool_search_tool_result","content":[]},{"type":"tool_result","content":{}},{"type":"tool_reference","tool_name":12},{"type":"tool_use","name":"ToolSearch"}]}]})", negative)) { CHECK(false); return; }
+    for (bool builtin : {false, true}) {
+        auto expected = negative;
+        const std::string alias = builtin ? "_ToolSearch" : "tool_search";
+        expected.find("tools")->as_array()[0].set("name", JsonValue::make_string(alias));
+        expected.find("messages")->as_array()[2].find("content")->as_array()[4].set("name", JsonValue::make_string(alias));
+        const auto result = rewrite_gpt_compat_request(json_stringify(negative), {}, builtin);
+        CHECK_EQ(result.body, json_stringify(expected));
+        CHECK(result.error.empty() && result.tool_aliases == GptToolAliases({{alias, "ToolSearch"}}));
+    }
+}
+
+void test_gpt_tool_mapping_deferred_rpc() {
+    using namespace xctf;
+    ScopedTestWatchdog watchdog(20000);
+    ZeroConfigFixture f(mapping_providers);
+    JsonValue inline_body, search_body;
+    if (!json_parse(R"({"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"InlineRun","input_schema":{"type":"object","properties":{"name":{"const":"InlineRun"}}}}}}]},{"role":"assistant","content":[{"type":"tool_use","id":"original-id","name":"InlineRun","input":{"name":"InlineRun"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"original-id","content":[{"type":"tool_reference","name":"InlineRun"}]}]}]})", inline_body) ||
+        !json_parse(R"({"tools":[{"name":"InlineRun","defer_loading":true},{"name":"ToolSearch"}],"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"ToolSearch","input":{"query":"select:InlineRun"}}]},{"role":"user","content":[{"type":"tool_result","content":[{"type":"tool_reference","tool_name":"InlineRun"},{"type":"tool_reference","name":"tool_search"}]}]}]})", search_body)) { CHECK(false); return; }
+    auto expected_inline = inline_body, expected_search = search_body;
+    expected_inline.find("messages")->as_array()[0].find("content")->as_array()[0].find("tool")->find("definition")->set("name", JsonValue::make_string("_InlineRun"));
+    expected_inline.find("messages")->as_array()[1].find("content")->as_array()[0].set("name", JsonValue::make_string("_InlineRun"));
+    expected_inline.find("messages")->as_array()[2].find("content")->as_array()[0].find("content")->as_array()[0].set("name", JsonValue::make_string("_InlineRun"));
+    expected_search.find("tools")->as_array()[0].set("name", JsonValue::make_string("_InlineRun"));
+    expected_search.find("tools")->as_array()[1].set("name", JsonValue::make_string("_ToolSearch"));
+    expected_search.find("messages")->as_array()[0].find("content")->as_array()[0].set("name", JsonValue::make_string("_ToolSearch"));
+    expected_search.find("messages")->as_array()[1].find("content")->as_array()[0].find("content")->as_array()[0].set("tool_name", JsonValue::make_string("_InlineRun"));
+    const auto raw = json_stringify(inline_body), expected = json_stringify(expected_inline);
+    for (bool dynamic : {false, true}) for (int mode : {0, 1, 2}) {
+        const auto id = std::string(dynamic ? "inline-" : "search-") + std::to_string(mode);
+        CHECK_EQ(mapping_decoded(mapping_request(f, id, dynamic ? raw : json_stringify(search_body), mode != 0)),
+                 dynamic ? expected : json_stringify(expected_search));
+        JsonValue wire, target;
+        if (!json_parse(mapping_reply({"_InlineRun", "__InlineRun", "_ToolSearch"}), wire)) { CHECK(false); return; }
+        for (const char* type : {"server_tool_use", "mcp_tool_use"}) {
+            auto block = JsonValue::make_object();
+            block.set("type", JsonValue::make_string(type));
+            block.set("name", JsonValue::make_string("_InlineRun"));
+            wire.find("content")->as_array().push_back(std::move(block));
+        }
+        target = wire;
+        target.find("content")->as_array()[1].set("name", JsonValue::make_string("InlineRun"));
+        if (!dynamic) target.find("content")->as_array()[3].set("name", JsonValue::make_string("ToolSearch"));
+        CHECK_EQ(mapping_response(f, id, json_stringify(wire), mode != 0), json_stringify(target));
+        if (mode == 1) CHECK_EQ(mapping_response(f, id, mapping_start("_InlineRun"), true), mapping_start("InlineRun"));
+        if (mode == 2) CHECK_EQ(mapping_response(f, id, mapping_frames({"_InlineRun"}, json_stringify(wire)), true),
+                               mapping_frames({"InlineRun"}, json_stringify(target)));
+    }
+    auto update = [&](bool enabled) {
+        auto state = management_call(*f.core, "GET", "/state");
+        const auto* revision = state.body.find("ui_revision");
+        if (!revision) { CHECK(false); return; }
+        auto patch = JsonValue::make_object(), sites = JsonValue::make_array();
+        patch.set("ui_revision", *revision);
+        sites.as_array().push_back(JsonValue::make_string(public_provider_key(f.catalog.providers.at(1).provider_key)));
+        patch.set("gpt_compat_sites", std::move(sites));
+        patch.set("gpt_client_compat", JsonValue::make_bool(enabled));
+        CHECK_EQ(management_call(*f.core, "PUT", "/gpt-compat", &patch).status, 200);
+    };
+    update(true);
+    auto manual = search_body;
+    manual.find("tools")->as_array()[1].set("name", JsonValue::make_string("tool_search"));
+    manual.find("messages")->as_array()[0].find("content")->as_array()[0].set("name", JsonValue::make_string("tool_search"));
+    CHECK_EQ(mapping_decoded(mapping_request(f, "deferred-manual", json_stringify(search_body), false, 1)), json_stringify(manual));
+    CHECK_EQ(mapping_response(f, "deferred-manual", mapping_reply({"_InlineRun", "tool_search"}), false), mapping_reply({"_InlineRun", "ToolSearch"}));
+    check_gpt_request_passthrough(mapping_request(f, "deferred-other", raw, false, 2), raw);
+    check_gpt_request_passthrough(mapping_request(f, "deferred-source", raw, false, 0, "openai"), raw);
+    check_gpt_request_passthrough(mapping_request(f, "deferred-model", raw, false, 0, "claude", "other-model", "other-model"), raw);
+    update(false);
+    for (size_t site : {size_t(0), size_t(1)}) {
+        const auto id = "deferred-off-" + std::to_string(site);
+        check_gpt_request_passthrough(mapping_request(f, id, raw, true, site), raw);
+        CHECK_EQ(mapping_response(f, id, mapping_start("_InlineRun"), true), mapping_start("_InlineRun"));
+    }
+    update(true);
+
+    auto other = inline_body, expected_other = expected_inline;
+    JsonValue unknown;
+    if (!json_parse(R"({"type":"tool_reference","name":"_InlineRun"})", unknown)) { CHECK(false); return; }
+    other.find("messages")->as_array()[2].find("content")->as_array().push_back(unknown);
+    expected_other.find("messages")->as_array()[0].find("content")->as_array()[0].find("tool")->find("definition")->set("name", JsonValue::make_string("__InlineRun"));
+    expected_other.find("messages")->as_array()[1].find("content")->as_array()[0].set("name", JsonValue::make_string("__InlineRun"));
+    expected_other.find("messages")->as_array()[2].find("content")->as_array()[0].find("content")->as_array()[0].set("name", JsonValue::make_string("__InlineRun"));
+    expected_other.find("messages")->as_array()[2].find("content")->as_array().push_back(unknown);
+    const auto other_raw = json_stringify(other), other_expected = json_stringify(expected_other);
+    const auto wire = mapping_reply({"_InlineRun", "__InlineRun"});
+    const auto restored = mapping_reply({"InlineRun", "__InlineRun"});
+    const auto other_restored = mapping_reply({"_InlineRun", "InlineRun"});
+    auto event = [&](const char* id, const std::string& text, const char* model = "gpt-6.1-sol") {
+        return make_gpt_intercept_event(id, "claude", "route-x", model, f.auth(), text, true);
+    };
+    for (const char* outcome : {"succeeded", "failed", "canceled"}) {
+        mapping_rpc(f, "request.intercept_before", event("inline-A", raw, "route-x"));
+        mapping_rpc(f, "request.intercept_before", event("inline-B", other_raw, "route-x"));
+        auto a = std::async(std::launch::async, mapping_worker, std::ref(f), "request.intercept_after", event("inline-A", raw));
+        auto b = std::async(std::launch::async, mapping_worker, std::ref(f), "request.intercept_after", event("inline-B", other_raw));
+        CHECK_EQ(mapping_decoded(a.get().checked()), expected);
+        CHECK_EQ(mapping_decoded(b.get().checked()), other_expected);
+        auto rb = std::async(std::launch::async, mapping_worker, std::ref(f), "response.intercept_stream_chunk", make_gpt_response_event("inline-B", wire, true));
+        auto ra = std::async(std::launch::async, mapping_worker, std::ref(f), "response.intercept_stream_chunk", make_gpt_response_event("inline-A", wire, true));
+        CHECK_EQ(mapping_decoded(ra.get().checked()), restored);
+        CHECK_EQ(mapping_decoded(rb.get().checked()), other_restored);
+        mapping_rpc(f, "request.complete", "{\"RequestID\":\"inline-A\",\"Outcome\":\"" + std::string(outcome) + "\"}");
+        CHECK_EQ(mapping_response(f, "inline-A", wire, true), wire);
+        CHECK_EQ(mapping_response(f, "inline-unknown", wire, true), wire);
+        CHECK_EQ(mapping_response(f, "inline-B", wire, true), other_restored);
+    }
+    CHECK_EQ(mapping_decoded(mapping_request(f, "inline-A", raw, true)), expected);
+    CHECK_EQ(mapping_decoded(mapping_rpc(f, "request.intercept_after", event("inline-A", other_raw))), other_expected);
+    CHECK_EQ(mapping_response(f, "inline-A", wire, true), other_restored);
+
+    for (int mode : {0, 1, 2}) {
+        const bool stream = mode != 0;
+        const auto id = "inline-reload-" + std::to_string(mode);
+        auto execute = [&](bool retry) {
+            const auto out = retry ? mapping_rpc(f, "request.intercept_after", event(id.c_str(), other_raw)) : mapping_request(f, id, raw, stream);
+            CHECK_EQ(mapping_decoded(out), retry ? other_expected : expected);
+            JsonValue env;
+            if (!json_parse(out, env)) { CHECK(false); return std::string(); }
+            const auto* result = env.find("result");
+            const auto* body = result && result->is_object() ? result->find("Body") : nullptr;
+            if (!body || !body->is_string()) { CHECK(false); return std::string(); }
+            return body->as_string();
+        };
+        auto reload = [&] { mapping_rpc(f, "plugin.reconfigure", mapping_config(f)); };
+        auto response = [&](const std::string& proof) {
+            JsonValue req;
+            if (!json_parse(make_gpt_response_event(id, wire, stream, -1), req)) { CHECK(false); return std::string(); }
+            if (!proof.empty()) req.set("RequestBody", JsonValue::make_string(proof));
+            if (!stream) return mapping_decoded(mapping_rpc(f, "response.intercept_after", json_stringify(req)));
+            req.set("Body", JsonValue::make_null());
+            mapping_rpc(f, "response.intercept_stream_chunk", json_stringify(req));
+            return mapping_response(f, id, wire, true);
+        };
+        const auto first = execute(false);
+        if (first.empty()) return;
+        if (mode == 2) { CHECK_EQ(response(first), restored); reload(); CHECK_EQ(mapping_response(f, id, wire, true), restored); }
+        else {
+            reload();
+            CHECK_EQ(response(""), wire);
+            CHECK_EQ(response(base64_encode(raw)), wire);
+            CHECK_EQ(response(first), restored);
+        }
+        CHECK_EQ(response(base64_encode(raw)), wire);
+        CHECK_EQ(response(first), restored);
+        const auto second = execute(true);
+        CHECK(!second.empty() && first != second);
+        reload();
+        CHECK_EQ(response(first), wire);
+        CHECK_EQ(response(second), other_restored);
+        mapping_rpc(f, "request.complete", "{\"RequestID\":\"" + id + "\",\"Outcome\":\"succeeded\"}");
+        CHECK_EQ(response(second), wire);
+    }
+    for (const std::string invalid : {u8"{私有标记", R"({"tools":[1]})", R"({"tools":[{"name":"InlineRun"}],"tool_choice":42})"}) {
+        CHECK_EQ(mapping_decoded(mapping_request(f, "inline-error", raw, true)), expected);
+        const auto logs = mapping_logs(f);
+        CHECK_EQ(mapping_decoded(mapping_rpc(f, "request.intercept_after", event("inline-error", invalid))), invalid);
+        check_mapping_warning(f, logs, invalid);
+        CHECK_EQ(mapping_response(f, "inline-error", wire, true), wire);
+    }
+    for (int mode : {0, 1, 2}) {
+        CHECK_EQ(mapping_decoded(mapping_request(f, "inline-hook", raw, true)), expected);
+        bool hit = false;
+        {
+            MappingHook hook(gpt_commit_hook, [&] {
+                hit = true;
+                if (mode == 0) throw std::runtime_error(u8"私有标记");
+                if (mode == 1) mapping_rpc(f, "request.complete", R"({"RequestID":"inline-hook","Outcome":"succeeded"})");
+                else mapping_rpc(f, "plugin.reconfigure", mapping_config(f));
+            });
+            check_gpt_request_passthrough(mapping_request(f, "inline-hook", raw, true), raw);
+        }
+        CHECK(hit);
+        CHECK_EQ(mapping_response(f, "inline-hook", wire, true), wire);
+    }
+    CHECK_EQ(mapping_decoded(mapping_request(f, "inline-response-error", raw, true)), expected);
+    for (const auto& invalid : MappingNames{R"({"content":42})", "data: " + wire + u8"\n\ndata: {私有标记\n\n"}) {
+        const auto logs = mapping_logs(f);
+        CHECK_EQ(mapping_response(f, "inline-response-error", invalid, invalid.front() != '{'), invalid);
+        check_mapping_warning(f, logs, invalid);
+        CHECK_EQ(mapping_response(f, "inline-response-error", wire, true), restored);
+    }
+    bool hit = false;
+    {
+        MappingHook hook(gpt_commit_hook, [&] { hit = true; throw std::runtime_error(u8"私有标记"); });
+        CHECK_EQ(mapping_response(f, "inline-response-error", wire, true), wire);
+    }
+    CHECK(hit);
+    CHECK_EQ(mapping_response(f, "inline-response-error", wire, true), restored);
+}
+
 void test_gpt_compat_nonstream_response_failure_passthrough() {
     using namespace xctf;
     const std::string providers = R"(api-keys:
@@ -9768,6 +10081,9 @@ int main(int argc, char* argv[]) {
         TEST_CASE(test_rpc_intercept_after_host_routing_and_cache),
         TEST_CASE(test_rpc_cache_invalidation_generation_interleaving),
         TEST_CASE(test_rpc_selected_auth_id_exact_match),
+        TEST_CASE(test_gpt_tool_mapping_deferred_references),
+        TEST_CASE(test_gpt_tool_mapping_dynamic_additions),
+        TEST_CASE(test_gpt_tool_mapping_deferred_rpc),
         TEST_CASE(test_gpt_tool_mapping_all_names),
         TEST_CASE(test_gpt_tool_mapping_request),
         TEST_CASE(test_gpt_tool_mapping_routes),

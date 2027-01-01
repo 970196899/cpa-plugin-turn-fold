@@ -75,26 +75,44 @@ bool replace_message_system_text(JsonValue& messages,
 bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliases& aliases,
                               std::string& error) {
     auto* tools = root.find("tools");
-    if (!tools) return true;
-    if (!tools->is_array()) {
+    if (!tools && !built_in_site) return true;
+    if (tools && !tools->is_array()) {
         error = "tools must be an array";
         return false;
     }
     std::unordered_set<std::string> occupied;
     std::vector<JsonValue*> names;
-    auto collect = [&](JsonValue& object) {
-        auto* name = object.find("name");
+    auto collect = [&](JsonValue& object, const char* field = "name") {
+        auto* name = object.find(field);
         if (name && name->is_string() && !name->as_string().empty()) {
             occupied.insert(name->as_string());
             names.push_back(name);
         }
     };
-    for (auto& tool : tools->as_array()) {
+    if (tools) for (auto& tool : tools->as_array()) {
         if (!tool.is_object()) {
             error = "tool must be an object";
             return false;
         }
         collect(tool);
+    }
+    auto is = [](const JsonValue& object, const char* field, std::string_view value) {
+        const auto* found = object.find(field);
+        return found && found->is_string() && found->as_string() == value;
+    };
+    auto* messages = root.find("messages");
+    // 完整内联声明排在顶层声明之后；孤立引用无资格建立映射。
+    if (built_in_site && messages) for (auto& message : messages->as_array()) {
+        if (!is(message, "role", "system")) continue;
+        auto* content = message.find("content");
+        if (!content || !content->is_array()) continue;
+        for (auto& block : content->as_array()) {
+            if (!is(block, "type", "tool_addition")) continue;
+            auto* tool = block.find("tool");
+            if (!tool || !tool->is_object() || is(*tool, "type", "tool_reference")) continue;
+            auto* definition = tool->find("definition");
+            if (definition && definition->is_object()) collect(*definition);
+        }
     }
 
     const size_t declared = names.size();
@@ -120,14 +138,35 @@ bool rewrite_named_references(JsonValue& root, bool built_in_site, GptToolAliase
             return false;
         }
     }
-    if (auto* messages = root.find("messages")) {
+    auto collect_reference = [&](JsonValue& reference) {
+        if (!is(reference, "type", "tool_reference")) return;
+        collect(reference);
+        collect(reference, "tool_name");
+    };
+    if (messages) {
         for (auto& message : messages->as_array()) {
             auto* content = message.find("content");
             if (!content || !content->is_array()) continue;
+            const bool system = is(message, "role", "system");
             for (auto& block : content->as_array()) {
                 if (!block.is_object()) continue;
-                const auto* type = block.find("type");
-                if (type && type->is_string() && type->as_string() == "tool_use") collect(block);
+                if (is(block, "type", "tool_use")) collect(block);
+                if (!built_in_site) continue;
+                if (system) {
+                    if (is(block, "type", "tool_addition")) {
+                        if (auto* tool = block.find("tool")) collect_reference(*tool);
+                    }
+                    continue;
+                }
+                collect_reference(block);
+                auto* nested = block.find("content");
+                if (!nested) continue;
+                if (is(block, "type", "tool_search_tool_result") && nested->is_object()) {
+                    if (auto* refs = nested->find("tool_references"); refs && refs->is_array())
+                        for (auto& ref : refs->as_array()) collect_reference(ref);
+                } else if (is(block, "type", "tool_result") && nested->is_array()) {
+                    for (auto& ref : nested->as_array()) collect_reference(ref);
+                }
             }
         }
     }
