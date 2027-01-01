@@ -1,4 +1,4 @@
-# 破除百限 (`xingchi-turn-fold` v0.9.0)
+# 破除百限 (`xingchi-turn-fold` v0.9.1)
 
 CLIProxyAPI 8.1.15 的零配置对话历史折叠插件（保留原插件 ID `xingchi-turn-fold` 与商店源以支持平滑升级）。长对话达到触发轮数时，将早期历史按原有算法折叠为文本，保留尾部消息、系统提示和工具结果，并在未配置站点触发轮数限制 `400` 时自动收录并开启折叠。
 
@@ -41,7 +41,7 @@ plugins:
 Windows C++17／MSVC，默认工具链入口 `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`。
 
 ```powershell
-# 构建 DLL（xingchi-turn-fold-v0.9.0.dll）并运行全部单元测试
+# 构建 DLL（xingchi-turn-fold-v0.9.1.dll）并运行全部单元测试
 .\build.ps1
 # 隔离输出并只跑指定用例
 .\build.ps1 -OutputDir "C:\临时目录\turn-fold" -Case @('test_panel_html_zero_config_and_auth_contract')
